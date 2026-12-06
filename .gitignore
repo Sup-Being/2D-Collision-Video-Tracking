@@ -1,0 +1,13 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.env
+build/
+dist/
+*.log
+*.avi
+*.mp4
+*.csv
+诊断_*.json
+诊断_*.png

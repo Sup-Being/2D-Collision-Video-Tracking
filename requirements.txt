@@ -1,0 +1,8 @@
+# 首次使用：在本文件夹打开 PowerShell，复制下一行命令（不要复制 #）。
+# powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -Launch
+# 自动创建 .venv、安装以下库、检查环境并启动。需先安装 64 位 Python 3.12（含 Tcl/Tk）。
+# 以后启动：powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1
+# 本文件为 pip 依赖清单；上面是注释，不会被 pip 执行。
+
+numpy==2.5.4
+opencv-python==5.0.0.93

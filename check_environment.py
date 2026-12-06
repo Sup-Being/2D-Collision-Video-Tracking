@@ -1,0 +1,24 @@
+"""Verify the published dependency versions and the Tk desktop runtime."""
+import sys
+import struct
+assert sys.version_info[:2] == (3, 12) and struct.calcsize('P') == 8, '64-bit Python 3.12 required'
+if '--python-only' in sys.argv:
+    print('Python 3.12 (64-bit) OK')
+    raise SystemExit(0)
+from importlib.metadata import version
+import cv2
+import numpy as np
+import tkinter as tk
+
+assert sys.version_info[:2] == (3, 12) and struct.calcsize('P') == 8
+for name, expected in [('numpy', '2.5.4'), ('opencv-python', '5.0.0.93')]:
+    assert version(name) == expected, f'{name}: expected {expected}, got {version(name)}'
+    print(f'{name}: {version(name)}')
+root = tk.Tk()
+root.withdraw()
+root.update_idletasks()
+root.destroy()
+image = np.zeros((32, 32, 3), np.uint8)
+ok, encoded = cv2.imencode('.jpg', image)
+assert ok and cv2.imdecode(encoded, cv2.IMREAD_COLOR).shape == image.shape
+print('Python, NumPy, OpenCV, JPEG and Tk checks passed.')
