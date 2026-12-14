@@ -1,4 +1,4 @@
-﻿import cv2
+import cv2
 import numpy as np
 import csv
 import math
@@ -612,8 +612,7 @@ class DisplayScale:
         self.shown_size = (shown_width, shown_height)
         if (shown_width, shown_height) == (width, height):
             return image
-        return cv2.resize(image, self.shown_size, interpolation=(
-            cv2.INTER_AREA if self.percent < 100 else cv2.INTER_LINEAR))
+        return cv2.resize(image,self.shown_size,interpolation=cv2.INTER_LINEAR)
 
     def to_source(self, x, y):
         width, height = self.source_size
@@ -706,7 +705,7 @@ def connection_error(exc):
 
 
 
-# v3.0.2：独立左侧工具栏、刚性位形约束和可恢复的导出。
+# v3.1.0：独立左侧工具栏、刚性位形约束和可恢复的导出。
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from datetime import datetime
@@ -722,7 +721,6 @@ class RigidTracker:
         self.h=np.asarray(h,np.float64)
         self.inv=np.linalg.inv(self.h)
         self.radii=np.asarray(radii,float)
-        self.gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
         self.pose=np.eye(3)
         self.pixel=np.asarray(points,np.float32)
         self.trusted=np.ones(3,bool)
@@ -732,6 +730,7 @@ class RigidTracker:
         self.areas=np.ones(3)
         hsv=cv2.cvtColor(frame,cv2.COLOR_BGR2HSV)
         self.color_profiles=[self.sample_color(hsv,p) for p in self.pixel]
+        self.ranges=[self.hsv_ranges(p) for p in self.color_profiles]
         detections=self.detect_regions(frame,[(p,max(20,float(r)*1.6)) for p,r in zip(self.pixel,self.radii)])
         picked=[]
         for i,p in enumerate(self.pixel):
@@ -751,12 +750,14 @@ class RigidTracker:
         if not np.isfinite(self.reference).all() or cv2.contourArea(self.reference.astype(np.float32))<1e-6:
             raise ValueError('标定或三点位形无效，请检查坐标。')
         self.initial_pixel=self.pixel.copy()
+        # fit 返回单位 pose；同一标定下重复投影的面积比例恒定。
+        self.fixed_scales=[self.area_scale(i,self.pose) for i in range(3)]
         self.initial={'points':self.pixel.tolist(),'homography':self.h.tolist(),
                       'world_shape':self.reference.tolist(),'hsv_profiles':self.color_profiles,
                       'marker_areas':self.areas.tolist()}
         self.diagnostics=[]
         self.last_diag={}
-        self.previous_raw=frame.copy()
+        self.previous_raw=frame
         self.failure_frame=None
         self.source_frame=None
 
@@ -778,16 +779,23 @@ class RigidTracker:
                     s_low=max(0,saturation*.32),s_high=min(255,saturation+90),
                     v_low=max(0,brightness*.35),v_high=min(255,brightness+100))
 
+    @staticmethod
+    def hsv_ranges(p):
+        # 预先按原判定计算 180 个离散色相，跨红色边界时拆成两段。
+        hue=np.arange(180,dtype=float)
+        valid=np.abs((hue-p['h']+90)%180-90)<=p['h_tolerance']
+        if not p['chromatic']: valid[:]=True
+        edges=np.flatnonzero(np.diff(np.r_[False,valid,False])).tolist()
+        return [((lo,math.ceil(p['s_low']),math.ceil(p['v_low'])),
+                 (hi-1,math.floor(p['s_high']),math.floor(p['v_high'])))
+                for lo,hi in zip(edges[::2],edges[1::2])]
+
     def detect(self,hsv,initial=False,area_limit=None):
         masks=[]
-        hue=hsv[:,:,0].astype(float)
-        for profile in self.color_profiles:
-            dh=np.abs((hue-profile['h']+90)%180-90)
-            valid=((hsv[:,:,1]>=profile['s_low']) & (hsv[:,:,1]<=profile['s_high'])
-                   & (hsv[:,:,2]>=profile['v_low']) & (hsv[:,:,2]<=profile['v_high']))
-            if profile['chromatic']:
-                valid &= dh<=profile['h_tolerance']
-            masks.append(valid)
+        for ranges in self.ranges:
+            mask=cv2.inRange(hsv,*ranges[0])
+            for limits in ranges[1:]: cv2.bitwise_or(mask,cv2.inRange(hsv,*limits),dst=mask)
+            masks.append(mask.view(np.bool_))
         mask=np.logical_or.reduce(masks).astype(np.uint8)*255
         n,labels,stats,centers=cv2.connectedComponentsWithStats(mask,8)
         result=[]
@@ -800,10 +808,9 @@ class RigidTracker:
             aspect=max(w/h,h/w)
             if fill<.3 or aspect>3.5 or x==0 or y==0 or x+w>=ww or y+h>=hh:
                 continue
-            hue=float(np.median(hsv[y:y+h,x:x+w,0][labels[y:y+h,x:x+w]==j]))
+            component=labels[y:y+h,x:x+w]==j
             result.append({'p':centers[j].astype(np.float32),'area':float(area),
-                           'hue':hue,'fill':float(fill),'aspect':float(aspect),
-                           'profiles':[k for k,m in enumerate(masks) if np.mean(m[y:y+h,x:x+w][labels[y:y+h,x:x+w]==j])>=.6]})
+                           'profiles':[k for k,m in enumerate(masks) if np.count_nonzero(m[y:y+h,x:x+w] & component)>=.6*int(area)]})
         return result
 
     def detect_regions(self,frame,regions):
@@ -841,23 +848,24 @@ class RigidTracker:
         return max(.05,abs(float(a[0]*b[1]-a[1]*b[0])))
 
     def candidates(self,detections,index,seeds,radius,pose):
-        expected=self.areas[index]*self.area_scale(index,pose)
+        expected=self.areas[index]*self.fixed_scales[index]
         out=[]
         for j,d in enumerate(detections):
             if index not in d['profiles']: continue
             ratio=d['area']/expected
-            distance=min(np.linalg.norm(d['p']-p) for p in seeds)
-            if .25<=ratio<=4 and distance<=radius:
+            if not .25<=ratio<=4: continue
+            distance=min(math.dist(d['p'],p) for p in seeds)
+            if distance<=radius:
                 quality=abs(math.log(ratio))*.2 + distance/max(radius,1)
                 out.append((quality,j))
         return [j for _,j in sorted(out)[:5]]
 
     def local_match(self,detections,index,pixel,pose,gate):
-        expected=self.areas[index]*self.area_scale(index,pose)
+        expected=self.areas[index]*self.fixed_scales[index]
         matches=[]
         for j,d in enumerate(detections):
             if index not in d['profiles']: continue
-            distance=np.linalg.norm(d['p']-pixel)
+            distance=math.dist(d['p'],pixel)
             ratio=d['area']/expected
             if distance<=gate and .35<=ratio<=3:
                 score=distance/gate + .2*abs(math.log(ratio))
@@ -871,6 +879,14 @@ class RigidTracker:
         # 相邻帧图像中的局部相似运动；测量坐标转换不参与强制拉回标记。
         a=self.pixel[ids].astype(float)
         b=to_world(observed,self.inv)[ids].astype(float)
+        if len(ids)==2:
+            # 两点相似变换的闭式解，复数乘法同时表示旋转和等比缩放。
+            u,v=a[1]-a[0]; dx,dy=b[1]-b[0]
+            denominator=max(2e-9,u*u+v*v)
+            real=(u*dx+v*dy)/denominator
+            imag=(u*dy-v*dx)/denominator
+            pixel=(self.pixel-a[0])@np.array([[real,imag],[-imag,real]])+b[0]
+            return np.eye(3),to_world(pixel,self.h),pixel.astype(np.float32)
         ac,bc=a.mean(0),b.mean(0)
         u,_,vt=np.linalg.svd((a-ac).T@(b-bc))
         rot=vt.T@u.T
@@ -891,27 +907,35 @@ class RigidTracker:
             self.diagnostics.append(self.last_diag)
             raise
         self.diagnostics.append(self.last_diag)
-        self.previous_raw=frame.copy()
+        self.previous_raw=frame
         return result
 
     def _update(self,frame,required):
-        gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
-        old=self.pixel.reshape(-1,1,2)
+        # 两帧使用完全相同的原图矩形；不缩放标记或标定坐标。
+        height,width=frame.shape[:2]
+        pad=int(np.clip(56+2*np.max(np.abs(self.velocity)),56,192))
+        x,y=np.maximum(0,self.pixel.min(0).astype(int)-pad)
+        right,bottom=self.pixel.max(0).astype(int)+pad+1
+        roi=np.s_[y:min(height,bottom),x:min(width,right)]
+        origin=np.array([x,y],np.float32)
+        prev=cv2.cvtColor(self.previous_raw[roi],cv2.COLOR_BGR2GRAY)
+        gray=cv2.cvtColor(frame[roi],cv2.COLOR_BGR2GRAY)
+        old=(self.pixel-origin).reshape(-1,1,2)
         candidate=self.pixel.copy()
         flow_good=np.zeros(3,bool)
         flow_found=np.zeros(3,bool)
         errors=np.full(3,np.inf); fb=np.full(3,np.inf)
         try:
-            new,status,err=cv2.calcOpticalFlowPyrLK(self.gray,gray,old,None,winSize=(31,31),maxLevel=4)
+            new,status,err=cv2.calcOpticalFlowPyrLK(prev,gray,old,None,winSize=(31,31),maxLevel=4)
             if new is not None and status is not None:
                 finite=np.isfinite(new.reshape(3,2)).all(1)
                 flow_found=finite & status.ravel().astype(bool)
-                candidate[flow_found]=new.reshape(3,2)[flow_found]
+                candidate[flow_found]=new.reshape(3,2)[flow_found]+origin
                 if err is not None:
                     errors=err.ravel()
-                back,reverse,_=cv2.calcOpticalFlowPyrLK(gray,self.gray,candidate.reshape(-1,1,2),None,winSize=(31,31),maxLevel=4)
+                back,reverse,_=cv2.calcOpticalFlowPyrLK(gray,prev,(candidate-origin).reshape(-1,1,2),None,winSize=(31,31),maxLevel=4)
                 if back is not None and reverse is not None:
-                    fb=np.linalg.norm(back.reshape(3,2)-self.pixel,axis=1)
+                    fb=np.linalg.norm(back.reshape(3,2)-old.reshape(3,2),axis=1)
                     flow_good=flow_found & reverse.ravel().astype(bool) & (fb<=2.5) & (errors<=35)
         except cv2.error:
             pass  # 光流异常仍尝试直接取样颜色标记识别。
@@ -936,8 +960,15 @@ class RigidTracker:
         self.last_diag['local_sampled_color_candidates']=[len(v) for v in lists]
         self.last_diag['candidate_centers']=[[detections[j]['p'].tolist() for j in ids] for ids in lists]
         anchors=np.flatnonzero(self.trusted)
+        full_fits={}
+        previous_world=to_world(self.pixel,self.h)
         models=[]; rejected_length=0; rejected_geometry=0
+        # 仅三个检测且各自唯一时，完整匹配只可能有一种编号。
+        unique=(len(detections)==3 and all(len(v)==1 for v in lists)
+                and len({v[0] for v in lists})==3)
         for i,j in combinations(anchors,2):
+            if unique and models and models[-1][5].all() and len(anchors)==3:
+                break
             for ai in lists[i]:
                 for aj in lists[j]:
                     if ai==aj:
@@ -946,7 +977,7 @@ class RigidTracker:
                     pair=to_world([detections[ai]['p'],detections[aj]['p']],self.h)
                     if not np.isfinite(pair).all():
                         continue
-                    ratio=np.linalg.norm(pair[0]-pair[1])/max(1e-9,np.linalg.norm(to_world(self.pixel,self.h)[i]-to_world(self.pixel,self.h)[j]))
+                    ratio=np.linalg.norm(pair[0]-pair[1])/max(1e-9,np.linalg.norm(previous_world[i]-previous_world[j]))
                     if not .9<=ratio<=1.1:
                         rejected_length+=1
                         continue
@@ -954,7 +985,7 @@ class RigidTracker:
                     pose,world,pixel=self.fit(observed,[i,j])
                     if not np.isfinite(pixel).all():
                         continue
-                    span=float(np.median([np.linalg.norm(pixel[a]-pixel[b]) for a,b in combinations(range(3),2)]))
+                    span=sorted(math.dist(pixel[a],pixel[b]) for a,b in combinations(range(3),2))[1]
                     gate=max(4,min(18,span*.1))
                     # 联合位形给出第三点的局部搜索位置，即使其光流完全失败也可重新捕获。
                     matches=[self.local_match(detections,k,pixel[k],pose,gate) for k in range(3)]
@@ -967,12 +998,16 @@ class RigidTracker:
                     supported=np.array([v is not None for v in matches])
                     ids=np.flatnonzero(supported & self.trusted)
                     if len(ids)==3:
-                        obs=to_world([detections[v]['p'] for v in matches],self.h)
-                        ratios=[np.linalg.norm(obs[a]-obs[b])/max(1e-9,np.linalg.norm(to_world(self.pixel,self.h)[a]-to_world(self.pixel,self.h)[b])) for a,b in combinations(range(3),2)]
-                        full_pose,full_world,full_pixel=self.fit(obs,[0,1,2])
-                        full_ok=(all(.9<=v<=1.1 for v in ratios)
-                                 and np.isfinite(full_pixel).all()
-                                 and all(np.linalg.norm(detections[matches[k]]['p']-full_pixel[k])<=gate for k in range(3)))
+                        key=tuple(matches)
+                        if key not in full_fits:
+                            obs=to_world([detections[v]['p'] for v in matches],self.h)
+                            ratios=[np.linalg.norm(obs[a]-obs[b])/max(1e-9,np.linalg.norm(previous_world[a]-previous_world[b])) for a,b in combinations(range(3),2)]
+                            fit=self.fit(obs,[0,1,2])
+                            valid=all(.9<=v<=1.1 for v in ratios) and np.isfinite(fit[2]).all()
+                            error=max(np.linalg.norm(detections[matches[k]]['p']-fit[2][k]) for k in range(3)) if valid else math.inf
+                            full_fits[key]=(fit,error)
+                        (full_pose,full_world,full_pixel),error=full_fits[key]
+                        full_ok=error<=gate
                         if full_ok:
                             pose,world,pixel=full_pose,full_world,full_pixel
                         else:
@@ -1021,7 +1056,6 @@ class RigidTracker:
         world=to_world(pixel,self.h)
         self.velocity=(pixel-self.pixel).astype(np.float32)
         self.pixel=pixel.astype(np.float32)
-        self.gray=gray
         self.pose=pose
         self.trusted=trusted
         self.last_diag.update({'detected_centers':[None if j is None else detections[j]['p'].tolist() for j in matches],
@@ -1166,7 +1200,7 @@ class StableApp(App):
             self.message=str(exc)
             return self.idle_image()
         self.trust = trust
-        self.clean_frame=frame.copy()
+        self.clean_frame=frame
         self.frame=frame.copy()
         self.points=pixel.tolist()
         self.prev_points=pixel.reshape(-1,1,2)
@@ -1289,7 +1323,7 @@ def export_segment(frames, records, fps, folder):
 def export_bundle(frames,records,fps,folder,initial,diagnostics,before,failure):
     # 即使第一帧就停止，也可保存诊断。先写诊断，视频编码失败不会丢失排查证据。
     folder=Path(folder)
-    stem='诊断_v3.0.2_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+    stem='诊断_v3.1.0_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f')
     info=folder/(stem+'.json')
     with info.open('w',encoding='utf-8') as f:
         json.dump({'initial':initial,'fps':fps,'frames':diagnostics},f,ensure_ascii=False,indent=2,allow_nan=False)
@@ -1328,6 +1362,8 @@ class PrefetchCapture:
         try:
             while not self.stop_event.is_set():
                 item=self.cap.read()
+                if isinstance(self.cap,PhoneCamera) and not item[0] and not self.cap.error and not self.cap.stopped.is_set():
+                    continue
                 while not self.stop_event.is_set():
                     try:
                         self.queue.put(item,timeout=.05)
@@ -1359,9 +1395,8 @@ class PrefetchCapture:
 
 class ThreadPipeline:
     def __init__(self):
-        self.tracking=ThreadPoolExecutor(1,thread_name_prefix='tracking')
-        self.encoding=ThreadPoolExecutor(1,thread_name_prefix='encoding')
-        self.slots=threading.BoundedSemaphore(3)
+        self.encoding=ThreadPoolExecutor(2,thread_name_prefix='encoding')
+        self.slots=threading.BoundedSemaphore(6)
     def encode(self,frame):
         self.slots.acquire()
         def work():
@@ -1375,32 +1410,36 @@ class ThreadPipeline:
             self.slots.release()
             raise
     def close(self):
-        self.tracking.shutdown(wait=True)
         self.encoding.shutdown(wait=True)
 
 
 class TrackerWindow:
     def __init__(self, cap, first, fps, live):
+        cv2.setNumThreads(2)
         self.cap,self.live=cap,live
         self.app=StableApp(first,fps)
         self.app.live_source=live
         self.root=tk.Tk()
-        self.root.title('视频追踪 v3.0.2 · 刚性三点追踪')
+        self.root.title('视频追踪 v3.1.0 · 刚性三点追踪')
         self.root.geometry('1280x820')
         self.root.configure(bg='#111827')
         self.root.minsize(880,640)
         self.pipeline=ThreadPipeline()
         self.app.pipeline=self.pipeline
-        self.pending=None
+        self.rate_start=None
+        self.rate_count=0
+        self.rate_text=""
         self.state_lock=threading.RLock()
         self.worker_stop=threading.Event()
+        self.ui_ready=threading.Event()
+        self.ui_ready.set()
         self.cap=cap if isinstance(cap,PrefetchCapture) else PrefetchCapture(cap)
         self.closed=False
         self.saving=False
         self.results=queue.Queue()
         self.file_frame=1
         self.eof=False
-        self.lights=LightControls(cap,first.shape[0]) if isinstance(cap,PhoneCamera) else None
+        self.lights=LightControls(self.cap.cap,first.shape[0]) if isinstance(self.cap.cap,PhoneCamera) else None
         self.view=DisplayScale(first.shape[1],first.shape[0])
         self.photo=None
         self.display=first.copy()
@@ -1422,7 +1461,7 @@ class TrackerWindow:
         scroller.bind('<Configure>',lambda e:scroller.itemconfigure(slot,width=e.width))
         def label(text):
             tk.Label(side,text=text,bg='#1e293b',fg='#cbd5e1',anchor='w',font=('Microsoft YaHei UI',10)).pack(fill='x',pady=(8,3))
-        tk.Label(side,text='视频追踪  v3.0.2',bg='#1e293b',fg='white',font=('Microsoft YaHei UI',17,'bold')).pack(anchor='w',pady=(0,12))
+        tk.Label(side,text='视频追踪  v3.1.0',bg='#1e293b',fg='white',font=('Microsoft YaHei UI',17,'bold')).pack(anchor='w',pady=(0,12))
         self.buttons={}
         def button(name,command,accent=False):
             b=ttk.Button(side,text=name,command=lambda:self.action(command),style='Accent.TButton' if accent else 'TButton')
@@ -1483,12 +1522,19 @@ class TrackerWindow:
 
     def tracking_loop(self):
         while not self.worker_stop.is_set():
+            self.ui_ready.wait(.02)
             if not self.state_lock.acquire(timeout=.01):
                 continue
             idle=True
             try:
                 app=self.app
-                if not self.saving and app.state=='RUN':
+                if self.saving or app.state!='RUN':
+                    self.rate_start=None
+                else:
+                    if self.rate_start is None:
+                        self.rate_start=time.perf_counter()
+                        self.rate_count=0
+                        self.rate_text=''
                     ok,frame=self.cap.poll()
                     if ok is not None:
                         idle=False
@@ -1498,6 +1544,13 @@ class TrackerWindow:
                                 raise ValueError('视频尺寸变化，请重启脚本')
                             app.source_frame=self.file_frame if not self.live else None
                             self.display=app.track_frame(frame)
+                            if app.state=='RUN':
+                                self.rate_count+=1
+                                now=time.perf_counter()
+                                if now-self.rate_start>=.5:
+                                    self.rate_text=f'处理速度 {self.rate_count/(now-self.rate_start):.1f} 帧/秒  |  '
+                                    self.rate_start=now
+                                    self.rate_count=0
                         else:
                             app.state='STOP' if self.live else 'END'
                             app.tracking_lost=self.live
@@ -1509,17 +1562,19 @@ class TrackerWindow:
                 self.app.message='处理错误：'+str(exc)
             finally:
                 self.state_lock.release()
-            # Yield the lock so UI actions can pause or close between frames.
-            self.worker_stop.wait(.001 if idle else .0001)
-
-    def finish_pending(self):
-        pass  # Operations use state_lock; no GUI-driven per-frame future.
+            # 仅在没有可用帧时休眠，界面请求由 ui_ready 优先调度。
+            if idle: self.worker_stop.wait(.001)
 
     def action(self, fn):
         try:
             if not self.saving:
-                with self.state_lock:
-                    fn()
+                self.ui_ready.clear()
+                try:
+                    with self.state_lock:
+                        self.ui_ready.set()
+                        fn()
+                finally:
+                    self.ui_ready.set()
         except Exception as exc:
             messagebox.showerror('操作提示',str(exc),parent=self.root)
 
@@ -1666,7 +1721,9 @@ class TrackerWindow:
         tick_started=time.perf_counter()
         if self.closed:
             return
-        acquired=self.state_lock.acquire(blocking=False)
+        self.ui_ready.clear()
+        acquired=self.state_lock.acquire(timeout=.012)
+        self.ui_ready.set()
         try:
             if not acquired:
                 return
@@ -1694,21 +1751,12 @@ class TrackerWindow:
                     if ok is None:
                         return
                     if ok and frame is not None and frame.size:
-                        if not self.live:
-                            self.file_frame+=1
                         if frame.shape!=app.clean_frame.shape:
                             app.state='STOP'; app.tracking_lost=True
                             app.message='视频尺寸变化，请重启脚本'
-                        elif app.state=='RUN':
-                            app.source_frame=self.file_frame if not self.live else None
-                            self.pending=self.pipeline.tracking.submit(app.track_frame,frame)
-                            return
                         else:
                             update_preview(app,frame)
-                    elif not self.live:
-                        app.state='END'; self.eof=True
-                        app.message='视频已结束，可以保存结果'
-                    elif not isinstance(self.cap,PhoneCamera) or self.cap.error:
+                    else:
                         app.state='STOP'; app.tracking_lost=True
                         app.message='视频连接中断，已有结果可保存'
                 now=time.perf_counter()
@@ -1722,15 +1770,22 @@ class TrackerWindow:
                     if app.state!='RUN':
                         self.display=app.idle_image()
                     self.view.set_percent(self.zoom.get())
-                    shown=self.view.render(self.display)
+                    # 快照与帧对应，耗时的图像转换和 Tk 绘制不持有追踪锁。
+                    image=self.display
+                    motion=app.motion_text()
+                    status=(self.rate_text if app.state=='RUN' else '')+app.message
+                    number,count=self.file_frame,len(app.frames)
+                    self.state_lock.release()
+                    acquired=False
+                    shown=self.view.render(image)
                     rgb=cv2.cvtColor(shown,cv2.COLOR_BGR2RGB)
                     hh,ww=rgb.shape[:2]
                     self.photo=tk.PhotoImage(data=f'P6\n{ww} {hh}\n255\n'.encode()+rgb.tobytes(),format='PPM')
                     self.canvas.itemconfigure(self.item,image=self.photo)
                     self.canvas.configure(scrollregion=(0,0,ww,hh))
-                    self.motion_info.set(app.motion_text())
-                    self.status.set(app.message)
-                    self.info.set(f'当前帧：{self.file_frame if not self.live else "实时"}\n已记录：{len(app.frames)} 帧 / 最多 30 秒\n恢复要求：连续 {app.required} 帧\n边长允许偏差：±10%')
+                    self.motion_info.set(motion)
+                    self.status.set(status)
+                    self.info.set(f'当前帧：{number if not self.live else "实时"}\n已记录：{count} 帧 / 最多 30 秒\n恢复要求：连续 {app.required} 帧\n边长允许偏差：±10%')
             app=self.app
             self.diff_spin.configure(state='normal' if app.state in ('CALIB','POINTS') and not self.saving else 'disabled')
             for name,b in self.buttons.items():
@@ -1759,7 +1814,7 @@ class TrackerWindow:
 
 
 def main():
-    parser=argparse.ArgumentParser(description='视频追踪 v3.0.2')
+    parser=argparse.ArgumentParser(description='视频追踪 v3.1.0')
     parser.add_argument('--source',type=parse_source,default=None)
     parser.add_argument('--phone-fps',type=float)
     args=parser.parse_args()
