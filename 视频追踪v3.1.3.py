@@ -373,7 +373,7 @@ def parse_source(value):
 
 def is_live_source(source):
     return isinstance(source, int) or str(source).lower().startswith(
-        ("rtsp://", "rtsps://", "http://", "https://"))
+        ("mvs://", "rtsp://", "rtsps://", "http://", "https://"))
 
 
 def update_preview(app, frame):
@@ -629,8 +629,9 @@ def select_source():
     print("  2 - 其它本机/虚拟摄像头（自行输入编号）")
     print("  3 - 手机 Android IP Camera（同一 Wi-Fi）")
     print("  4 - 追踪已有视频（输入本地视频文件路径）")
+    print("  5 - 海康 MVS USB 工业相机（数据线直连）")
     while True:
-        choice = input("请选择 1 / 2 / 3 / 4 [默认 3]：").strip() or "3"
+        choice = input("请选择 1 / 2 / 3 / 4 / 5 [默认 3]：").strip() or "3"
         if choice == "1":
             return 0
         if choice == "2":
@@ -643,6 +644,8 @@ def select_source():
                 return phone_url(input("手机网址（与电脑浏览器中能打开的地址相同）："))
             except ValueError as exc:
                 print(exc)
+        elif choice == "5":
+            return "mvs://"
         elif choice == "4":
             while True:
                 path = input("请输入视频文件完整路径（可粘贴带引号的路径；直接回车返回菜单）：").strip()
@@ -655,10 +658,181 @@ def select_source():
                     return path
                 print("找不到该视频文件，请输入文件路径，而不是文件夹或网页地址。")
         else:
-            print("请输入 1、2、3 或 4。")
+            print("请输入 1、2、3、4 或 5。")
+
+
+class MvsCamera:
+    """USB3 Vision：只有读取线程持有取流缓冲，输出独立 BGR 图像。"""
+    def __init__(self, serial):
+        import sys
+        from pathlib import Path
+        roots=[Path(os.environ[k])/'MVS' for k in ('ProgramFiles(x86)','ProgramFiles') if k in os.environ]
+        if os.getenv('MVCAM_COMMON_RUNENV'):
+            roots.append(Path(os.environ['MVCAM_COMMON_RUNENV']).parent)
+        for root in roots:
+            folder=root/'Development/Samples/Python/MvImport'
+            if (folder/'MvCameraControl_class.py').is_file():
+                sys.path.insert(0,str(folder))
+                break
+        try:
+            import MvCameraControl_class as sdk
+        except (ImportError,OSError) as exc:
+            raise RuntimeError('请安装海康 MVS 客户端及开发组件（含 Python 示例和 USB 驱动），使用 64 位 Python。'+str(exc)) from exc
+        self.sdk=sdk
+        self.cam=sdk.MvCamera()
+        self.cleanup=[]
+        self.last_id=None
+        self.missed=0
+        self.grabbing=False
+        try:
+            self.connect(serial)
+        except BaseException:
+            self.release()
+            raise
+
+    @staticmethod
+    def check(code,operation):
+        if code:
+            raise RuntimeError(f'MVS {operation}失败 (0x{code & 0xffffffff:08X})。请检查 USB 连接，断开 MVS 客户端或其他程序中的相机后重试。')
+
+    def settings(self):
+        import ctypes
+        c=self.cam
+        data={'limits':{}}
+        enabled=ctypes.c_bool()
+        self.check(c.MV_CC_GetBoolValue('AcquisitionFrameRateEnable',enabled),'读取限帧开关')
+        data['limit']=enabled.value
+        for key in ('AcquisitionFrameRate','ExposureTime','Gain','ResultingFrameRate'):
+            v=self.sdk.MVCC_FLOATVALUE()
+            self.check(c.MV_CC_GetFloatValue(key,v),'读取 '+key)
+            data[key]=v.fCurValue
+            data['limits'][key]=(v.fMin,v.fMax)
+        for key in ('GainAuto','ExposureAuto'):
+            v=self.sdk.MVCC_ENUMVALUE()
+            self.check(c.MV_CC_GetEnumValue(key,v),'读取 '+key)
+            data[key]=int(v.nCurValue)
+        return data
+
+    def configure(self,requested):
+        old=self.settings()
+        if requested is None:
+            return old
+        for key in ('AcquisitionFrameRate','ExposureTime','Gain'):
+            lo,hi=old['limits'][key]
+            if not lo<=requested[key]<=hi:
+                raise ValueError(f'{key} 超出范围：{lo:g} ～ {hi:g}')
+        if requested['limit'] and requested['AcquisitionFrameRate']<2:
+            raise ValueError('本程序要求采集帧率至少 2 Hz')
+        if requested['ExposureTime']>500000:
+            raise ValueError('连续追踪模式下曝光时间不能超过 500000 μs')
+        c=self.cam
+        undo=[]
+        def write(fn,key,val,previous):
+            if val!=previous:
+                self.check(fn(key,val),'设置 '+key)
+                undo.append((fn,key,previous))
+        try:
+            write(c.MV_CC_SetBoolValue,'AcquisitionFrameRateEnable',requested['limit'],old['limit'])
+            if requested['limit']:
+                write(c.MV_CC_SetFloatValue,'AcquisitionFrameRate',requested['AcquisitionFrameRate'],old['AcquisitionFrameRate'])
+            for mode,key in [('ExposureAuto','ExposureTime'),('GainAuto','Gain')]:
+                write(c.MV_CC_SetEnumValue,mode,requested[mode],old[mode])
+                if requested[mode]==0:
+                    write(c.MV_CC_SetFloatValue,key,requested[key],old[key])
+            actual=self.settings()
+            if not 1<actual['ResultingFrameRate']<math.inf:
+                raise ValueError('理论帧率过低，请缩短曝光时间')
+            self.fps=actual['ResultingFrameRate']
+            return actual
+        except Exception as exc:
+            failed=[key for fn,key,val in reversed(undo) if fn(key,val)]
+            if failed:
+                raise RuntimeError('部分参数未能恢复，请断开重连并检查：'+', '.join(failed)) from exc
+            raise
+
+
+    def connect(self,serial):
+        s,c=self.sdk,self.cam
+        self.check(s.MvCamera.MV_CC_Initialize(),'初始化')
+        self.cleanup.append(s.MvCamera.MV_CC_Finalize)
+        devices=s.MV_CC_DEVICE_INFO_LIST()
+        self.check(s.MvCamera.MV_CC_EnumDevices(s.MV_USB_DEVICE,devices),'枚举')
+        def name(buf):
+            return bytes(buf).split(b'\0')[0].decode(errors='replace')
+        found=[]
+        for i in range(devices.nDeviceNum):
+            info=devices.pDeviceInfo[i].contents
+            usb=info.SpecialInfo.stUsb3VInfo
+            sn=name(usb.chSerialNumber)
+            if not serial or sn==serial:
+                found.append(info)
+                print(f'{len(found)}. {name(usb.chModelName)} ({sn})')
+        if not found:
+            raise RuntimeError('未找到匹配的 MVS USB 工业相机，请检查数据线和驱动。')
+        index=input('请选择工业相机序号：').strip() if len(found)>1 else '1'
+        if not index.isdecimal() or not 1<=int(index)<=len(found):
+            raise ValueError('工业相机序号无效')
+        self.check(c.MV_CC_CreateHandle(found[int(index)-1]),'创建句柄')
+        self.cleanup.append(c.MV_CC_DestroyHandle)
+        self.check(c.MV_CC_OpenDevice(s.MV_ACCESS_Exclusive,0),'打开相机')
+        self.cleanup.append(c.MV_CC_CloseDevice)
+        for key,expected in [('TriggerMode',0),('AcquisitionMode',2)]:
+            value=s.MVCC_ENUMVALUE()
+            self.check(c.MV_CC_GetEnumValue(key,value),key)
+            if value.nCurValue!=expected:
+                raise RuntimeError('请在 MVS 中关闭触发模式、选择连续采集，然后断开相机再试。')
+        rate=s.MVCC_FLOATVALUE()
+        self.check(c.MV_CC_GetFloatValue('ResultingFrameRate',rate),'读取帧率')
+        self.fps=float(rate.fCurValue)
+        if not math.isfinite(self.fps) or self.fps<=1:
+            raise ValueError('相机返回的帧率无效')
+        self.colors={s.PixelType_Gvsp_BayerGB8:cv2.COLOR_BayerGBRG2BGR,
+                     s.PixelType_Gvsp_BayerGR8:cv2.COLOR_BayerGRBG2BGR,
+                     s.PixelType_Gvsp_BayerRG8:cv2.COLOR_BayerRGGB2BGR,
+                     s.PixelType_Gvsp_BayerBG8:cv2.COLOR_BayerBGGR2BGR,
+                     s.PixelType_Gvsp_Mono8:cv2.COLOR_GRAY2BGR}
+        self.check(c.MV_CC_StartGrabbing(),'启动采集')
+        self.cleanup.append(c.MV_CC_StopGrabbing)
+        self.grabbing=True
+        print(f'MVS 相机已连接，设备报告 {self.fps:.3f} FPS')
+
+    def isOpened(self):
+        return self.grabbing
+
+    def get(self,prop):
+        return self.fps if prop==cv2.CAP_PROP_FPS else 0
+
+    def read(self):
+        f=self.sdk.MV_FRAME_OUT()
+        self.check(self.cam.MV_CC_GetImageBuffer(f,1500),'取帧')
+        try:
+            info=f.stFrameInfo
+            w,h,fmt=info.nWidth,info.nHeight,info.enPixelType
+            if not f.pBufAddr or w*h==0 or info.nFrameLen<w*h:
+                raise RuntimeError('MVS 返回不完整图像')
+            if fmt not in self.colors:
+                raise ValueError('请在 MVS 将像素格式设为 Bayer 8 位或 Mono8 后重试。')
+            raw=np.ctypeslib.as_array(f.pBufAddr,shape=(h,w))
+            image=cv2.cvtColor(raw,self.colors[fmt])
+            if self.last_id is not None:
+                gap=info.nFrameNum-self.last_id-1
+                if gap>0:
+                    self.missed+=gap
+            self.last_id=info.nFrameNum
+            return True,image
+        finally:
+            self.cam.MV_CC_FreeImageBuffer(f)
+
+    def release(self):
+        self.grabbing=False
+        while self.cleanup:
+            self.cleanup.pop()()
+
 
 
 def open_source(source, phone_fps=None):
+    if str(source).lower().startswith("mvs://"):
+        return MvsCamera(source[6:])
     if isinstance(source, str) and source.lower().startswith(("http://", "https://")):
         url = phone_url(source)
         username = input("手机软件中设置的用户名：").strip()
@@ -705,7 +879,7 @@ def connection_error(exc):
 
 
 
-# v3.1.0：独立左侧工具栏、刚性位形约束和可恢复的导出。
+# v3.1.3：独立左侧工具栏、刚性位形约束和可恢复的导出。
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from datetime import datetime
@@ -1152,6 +1326,7 @@ class StableApp(App):
                 if distances[i]<=getattr(self,'corner_hit_radius',20):
                     self.drag=('corner',i)
                     self.calib_frozen=True
+                    self.message='画面已固定，可继续拖动四角，完成后点击确认。重新标记可恢复预览。'
             elif event==cv2.EVENT_MOUSEMOVE and self.drag and self.drag[0]=='corner':
                 hh,ww=self.clean_frame.shape[:2]
                 self.corners[self.drag[1]]=[float(np.clip(x,0,ww-1)),float(np.clip(y,0,hh-1))]
@@ -1323,7 +1498,7 @@ def export_segment(frames, records, fps, folder):
 def export_bundle(frames,records,fps,folder,initial,diagnostics,before,failure):
     # 即使第一帧就停止，也可保存诊断。先写诊断，视频编码失败不会丢失排查证据。
     folder=Path(folder)
-    stem='诊断_v3.1.0_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+    stem='诊断_v3.1.3_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f')
     info=folder/(stem+'.json')
     with info.open('w',encoding='utf-8') as f:
         json.dump({'initial':initial,'fps':fps,'frames':diagnostics},f,ensure_ascii=False,indent=2,allow_nan=False)
@@ -1354,6 +1529,8 @@ class PrefetchCapture:
     def __init__(self, cap):
         self.cap=cap
         self.queue=queue.Queue(maxsize=3)
+        self.commands=queue.Queue()
+        self.preview=isinstance(cap,MvsCamera)
         self.stop_event=threading.Event()
         self.error=None
         self.thread=threading.Thread(target=self._run,name='video-reader',daemon=False)
@@ -1361,9 +1538,17 @@ class PrefetchCapture:
     def _run(self):
         try:
             while not self.stop_event.is_set():
+                if not self.commands.empty():
+                    request,reply=self.commands.get_nowait()
+                    try:reply.put(self.cap.configure(request))
+                    except Exception as exc:reply.put(exc)
                 item=self.cap.read()
                 if isinstance(self.cap,PhoneCamera) and not item[0] and not self.cap.error and not self.cap.stopped.is_set():
                     continue
+                if self.preview:
+                    while not self.queue.empty():
+                        try: self.queue.get_nowait()
+                        except queue.Empty: break
                 while not self.stop_event.is_set():
                     try:
                         self.queue.put(item,timeout=.05)
@@ -1415,12 +1600,11 @@ class ThreadPipeline:
 
 class TrackerWindow:
     def __init__(self, cap, first, fps, live):
-        cv2.setNumThreads(2)
         self.cap,self.live=cap,live
         self.app=StableApp(first,fps)
         self.app.live_source=live
         self.root=tk.Tk()
-        self.root.title('视频追踪 v3.1.0 · 刚性三点追踪')
+        self.root.title('视频追踪 v3.1.3 · 刚性三点追踪')
         self.root.geometry('1280x820')
         self.root.configure(bg='#111827')
         self.root.minsize(880,640)
@@ -1461,12 +1645,15 @@ class TrackerWindow:
         scroller.bind('<Configure>',lambda e:scroller.itemconfigure(slot,width=e.width))
         def label(text):
             tk.Label(side,text=text,bg='#1e293b',fg='#cbd5e1',anchor='w',font=('Microsoft YaHei UI',10)).pack(fill='x',pady=(8,3))
-        tk.Label(side,text='视频追踪  v3.1.0',bg='#1e293b',fg='white',font=('Microsoft YaHei UI',17,'bold')).pack(anchor='w',pady=(0,12))
+        tk.Label(side,text='视频追踪  v3.1.3',bg='#1e293b',fg='white',font=('Microsoft YaHei UI',17,'bold')).pack(anchor='w',pady=(0,12))
         self.buttons={}
         def button(name,command,accent=False):
             b=ttk.Button(side,text=name,command=lambda:self.action(command),style='Accent.TButton' if accent else 'TButton')
             b.pack(fill='x',pady=3)
             self.buttons[name]=b
+        if isinstance(self.cap.cap,MvsCamera):
+            button('相机参数 · 帧率 / 亮度',self.camera_dialog)
+            label('首次拖动四角前可调整相机')
         button('确认 / 开始标定',self.confirm,True)
         button('开始 / 继续',self.app.start)
         button('停止',self.app.stop)
@@ -1502,7 +1689,8 @@ class TrackerWindow:
         self.motion_info=tk.StringVar(value=self.app.motion_text())
         tk.Label(right,textvariable=self.motion_info,bg='#172554',fg='#e0f2fe',
                  font=('Microsoft YaHei UI',10),justify='right',anchor='e',padx=10,pady=6).pack(fill='x',pady=(0,8))
-        holder=tk.Frame(right,bg='#111827')
+        self.coord_panel=None
+        holder=self.holder=tk.Frame(right,bg='#111827')
         holder.pack(fill='both',expand=True)
         self.canvas=tk.Canvas(holder,bg='#080e18',highlightthickness=0)
         sy=ttk.Scrollbar(holder,orient='vertical',command=self.canvas.yview)
@@ -1529,8 +1717,10 @@ class TrackerWindow:
             try:
                 app=self.app
                 if self.saving or app.state!='RUN':
+                    self.cap.preview=isinstance(self.cap.cap,MvsCamera)
                     self.rate_start=None
                 else:
+                    self.cap.preview=False
                     if self.rate_start is None:
                         self.rate_start=time.perf_counter()
                         self.rate_count=0
@@ -1565,6 +1755,110 @@ class TrackerWindow:
             # 仅在没有可用帧时休眠，界面请求由 ui_ready 优先调度。
             if idle: self.worker_stop.wait(.001)
 
+    def camera_dialog(self):
+        if self.app.state!='CALIB' or self.app.calib_frozen:
+            raise ValueError('请在首次拖动四角前设置；如已开始标定，请先重新标记。')
+        win=tk.Toplevel(self.root)
+        win.title('MVS · 采集与亮度')
+        win.transient(self.root)
+        win.resizable(False,False)
+        win.grab_set()
+        panel=ttk.Frame(win,padding=16)
+        panel.pack()
+        if not hasattr(self,'camera_controls'):
+            self.camera_controls=(tk.BooleanVar(self.root),tk.StringVar(self.root))
+        limit,mode=self.camera_controls
+        modes=('关闭','一次','连续')
+        # Tk 变量由主窗口持有，避免取流线程回收弹窗回调时跨线程销毁。
+        if not hasattr(self,'camera_vars'):
+            self.camera_vars=(tk.StringVar(self.root),tk.StringVar(self.root))
+        rate,tip=self.camera_vars
+        rate.set('')
+        fields={}
+        ranges={}
+        busy=False
+        current={}
+        def toggle(*args):
+            fields['AcquisitionFrameRate'].configure(state='normal' if limit.get() else 'disabled')
+            fields['Gain'].configure(state='normal' if mode.get()==modes[0] else 'disabled')
+        check=ttk.Checkbutton(panel,text='启用采集帧率限制',variable=limit,command=toggle)
+        check.grid(row=0,column=0,columnspan=3,sticky='w')
+        for row,(key,title) in enumerate([('AcquisitionFrameRate','采集帧率 (Hz)'),('ExposureTime','曝光时间 (μs)'),('Gain','增益 (dB)')],1):
+            ttk.Label(panel,text=title).grid(row=row,column=0,sticky='w',pady=6)
+            fields[key]=ttk.Entry(panel,width=15)
+            fields[key].grid(row=row,column=1,padx=8)
+            ranges[key]=ttk.Label(panel)
+            ranges[key].grid(row=row,column=2,sticky='w')
+        ttk.Label(panel,text='自动增益').grid(row=4,column=0,sticky='w')
+        combo=ttk.Combobox(panel,values=modes,textvariable=mode,width=13,state='readonly')
+        combo.grid(row=4,column=1)
+        combo.bind('<<ComboboxSelected>>',toggle)
+        for row,text in enumerate((rate,'应用时采用手动曝光。曝光越长，理论帧率可能越低。','自动增益时点“读取”查看当前增益。关闭窗口后再拖动四角。',tip),5):
+            opts={'text':text} if isinstance(text,str) else {'textvariable':text}
+            ttk.Label(panel,wraplength=420,**opts).grid(row=row,column=0,columnspan=3,sticky='w',pady=4)
+        def submit(apply=False):
+            nonlocal busy
+            if busy:return
+            request=None
+            if apply:
+                request=dict(limit=limit.get(),GainAuto=modes.index(mode.get()),ExposureAuto=0)
+                try:
+                    for key,entry in fields.items():
+                        request[key]=current[key] if entry.instate(['disabled']) else float(entry.get())
+                except ValueError:
+                    tip.set('请输入有效数字。')
+                    return
+            busy=True
+            tip.set('正在与相机通信…')
+            for widget in [refresh,save,check,combo,*fields.values()]:widget.configure(state='disabled')
+            reply=queue.Queue()
+            self.cap.commands.put((request,reply))
+            def receive():
+                nonlocal busy
+                if not win.winfo_exists():return
+                try:data=reply.get_nowait()
+                except queue.Empty:
+                    if self.cap.thread.is_alive():
+                        win.after(25,receive)
+                        return
+                    data=RuntimeError('取流已停止，请检查相机连接。')
+                busy=False
+                refresh.configure(state='normal')
+                if isinstance(data,Exception):
+                    tip.set(str(data))
+                    if not current:return
+                else:
+                    current.update(data)
+                    limit.set(data['limit'])
+                    mode.set(modes[data['GainAuto']])
+                    for key,entry in fields.items():
+                        entry.configure(state='normal')
+                        entry.delete(0,'end')
+                        entry.insert(0,str(round(data[key],6)))
+                        lo,hi=data['limits'][key]
+                        if key=='ExposureTime':hi=min(hi,500000)
+                        if key=='AcquisitionFrameRate':lo=max(lo,2)
+                        ranges[key].configure(text=f'{lo:.6g} ～ {hi:.8g}')
+                    fps=data['ResultingFrameRate']
+                    self.app.fps=fps
+                    rate.set(f'相机理论帧率：{fps:.4f} Hz     采样间隔：{1000/fps:.3f} ms')
+                    tip.set('已应用并读回，请查看预览。' if apply else '已读取相机当前参数。')
+                check.configure(state='normal')
+                combo.configure(state='readonly')
+                save.configure(state='normal')
+                fields['ExposureTime'].configure(state='normal')
+                toggle()
+            win.after(20,receive)
+        def dismiss():
+            if not busy:win.destroy()
+        refresh=ttk.Button(panel,text='读取',command=submit)
+        save=ttk.Button(panel,text='应用并预览',command=lambda:submit(True),style='Accent.TButton')
+        for i,b in enumerate((refresh,save,ttk.Button(panel,text='完成',command=dismiss))):
+            b.grid(row=9,column=i,pady=6)
+        win.protocol('WM_DELETE_WINDOW',dismiss)
+        submit()
+
+
     def action(self, fn):
         try:
             if not self.saving:
@@ -1583,7 +1877,7 @@ class TrackerWindow:
         self.zoom.set(max(5,min(100,int(100*min(max(1,self.canvas.winfo_width()-20)/w,max(1,self.canvas.winfo_height()-20)/h)))))
 
     def mouse(self,e,event):
-        if self.saving or self.app.state=='RUN':
+        if self.coord_panel is not None or self.saving or self.app.state=='RUN':
             return
         pos=self.view.to_source(self.canvas.canvasx(e.x),self.canvas.canvasy(e.y))
         if pos:
@@ -1596,36 +1890,29 @@ class TrackerWindow:
             app.validate_corners()
             app.calib_frozen=True
             app.drag=None
-            dialog=tk.Toplevel(self.root)
-            dialog.title('四角实际坐标 · 单位 mm')
-            dialog.transient(self.root)
-            dialog.grab_set()
-            entries=[]
+            if self.coord_panel is not None:
+                return
+            # 在主窗口输入坐标，按钮回调立即返回并释放 state_lock。
+            panel=self.coord_panel=ttk.Frame(self.holder.master,padding=6)
+            panel.pack(before=self.holder,fill='x',pady=(0,6))
+            app.message='画面已固定，请填写四角实际坐标（mm），按 Enter 确认，Esc 返回。'
+            self.entries=[]
             for row,name in enumerate(('左上','右上','右下','左下')):
-                ttk.Label(dialog,text=name).grid(row=row,column=0,padx=12,pady=8)
+                r,col=divmod(row,2)
+                col*=5
+                ttk.Label(panel,text=name).grid(row=r,column=col,padx=4)
                 pair=[]
-                for col,axis in enumerate(('X','Y')):
-                    ttk.Label(dialog,text=axis).grid(row=row,column=1+col*2)
-                    entry=ttk.Entry(dialog,width=12)
-                    entry.grid(row=row,column=2+col*2,padx=8)
+                for k,axis in enumerate(('X','Y')):
+                    ttk.Label(panel,text=axis).grid(row=r,column=col+2*k+1)
+                    entry=ttk.Entry(panel,width=10)
+                    entry.grid(row=r,column=col+2*k+2,padx=4,pady=4)
+                    entry.bind('<Return>',lambda e:self.accept_coordinates())
+                    entry.bind('<Escape>',lambda e:self.cancel_coordinates())
                     pair.append(entry)
-                entries.append(pair)
-            def accept():
-                try:
-                    world=np.array([[float(e.get()) for e in pair] for pair in entries],np.float32)
-                    if not np.isfinite(world).all() or abs(cv2.contourArea(world))<1e-6:
-                        raise ValueError('请输入有效且不共线的四角坐标')
-                    h,_=cv2.findHomography(np.array(app.corners,np.float32),world,0)
-                    if h is None or not np.isfinite(h).all() or abs(np.linalg.det(h))<1e-12:
-                        raise ValueError('无法标定，请检查四角顺序和坐标')
-                    app.pending_h=h; app.input_thread=None; app.state='WORLD_INPUT'
-                    app.poll_coordinate_input()
-                    app.message='拖三角形内部平移；拖 SCALE 缩放、ROTATE 旋转；拖圆心拉伸，圆周调半径；完成后确认。'
-                    dialog.destroy()
-                except Exception as exc:
-                    messagebox.showerror('坐标错误',str(exc),parent=dialog)
-            ttk.Button(dialog,text='确认坐标',command=accept).grid(row=4,column=0,columnspan=5,pady=12)
-            self.root.wait_window(dialog)
+                self.entries.append(pair)
+            ttk.Button(panel,text='确认坐标',command=self.accept_coordinates).grid(row=0,column=10,padx=4)
+            ttk.Button(panel,text='返回调整',command=self.cancel_coordinates).grid(row=1,column=10,padx=4)
+            self.entries[0][0].focus_set()
         elif app.state=='CALIB':
             raise ValueError('请先选择四个角点')
         elif app.state=='POINTS':
@@ -1637,6 +1924,38 @@ class TrackerWindow:
             app.confirm()
             self.diff_spin.configure(state='disabled')
 
+    def cancel_coordinates(self):
+        if self.coord_panel is None:return
+        self.coord_panel.destroy()
+        self.coord_panel=None
+        self.entries=[]
+        if self.app.state=='CALIB':
+            self.app.message='画面已固定，可继续拖动角点。点击重新标记可恢复实时预览。' if self.live else '可继续拖动角点。'
+
+    def accept_coordinates(self):
+        if self.coord_panel is None:return
+        app=self.app
+        if app.state!='CALIB':
+            self.cancel_coordinates()
+            return
+        try:
+            world=np.array([[float(e.get()) for e in pair] for pair in self.entries],np.float32)
+            if not np.isfinite(world).all() or abs(cv2.contourArea(world))<1e-6:
+                raise ValueError('请输入有效且不共线的四角坐标')
+            h,_=cv2.findHomography(np.array(app.corners,np.float32),world,0)
+            if h is None or not np.isfinite(h).all() or abs(np.linalg.det(h))<1e-12:
+                raise ValueError('无法标定，请检查四角顺序和坐标')
+        except (ValueError,cv2.error,OverflowError):
+            app.message='坐标无效：请填写全部 8 个数字，并检查四角顺序和面积。'
+            self.status.set(app.message)
+            return
+        self.cancel_coordinates()
+        app.pending_h=h
+        app.input_thread=None
+        app.state='WORLD_INPUT'
+        app.poll_coordinate_input()
+        app.message='拖三角形内部平移；拖 SCALE 缩放、ROTATE 旋转；拖圆心拉伸，圆周调半径；完成后确认。'
+
     def apply_required(self):
         value=int(self.required.get())
         if not 1<=value<=60:
@@ -1646,6 +1965,7 @@ class TrackerWindow:
     def reset(self):
         if (self.app.frames or (self.app.tracker and self.app.tracker.diagnostics)) and not self.app.saved and not messagebox.askyesno('未保存结果','重新标记将清空本段结果，是否继续？',parent=self.root):
             return
+        self.cancel_coordinates()
         self.app.reset()
         self.app.tracker=None
         self.app.tracking_lost=False
@@ -1748,9 +2068,10 @@ class TrackerWindow:
                     pass  # 编辑数字期间暂用上一次有效设置。
                 if self.live and app.state!='RUN':
                     ok,frame=self.cap.poll()
+                    # 没有新帧时仍须刷新角点、三点和工具栏。
                     if ok is None:
-                        return
-                    if ok and frame is not None and frame.size:
+                        pass
+                    elif ok and frame is not None and frame.size:
                         if frame.shape!=app.clean_frame.shape:
                             app.state='STOP'; app.tracking_lost=True
                             app.message='视频尺寸变化，请重启脚本'
@@ -1764,7 +2085,7 @@ class TrackerWindow:
                             repr(app.points), repr(app.corners), repr(getattr(app,'radii',())), app.message)
                 due=now>=getattr(self,'_next_paint',0)
                 changed=visual_key!=getattr(self,'_paint_key',None)
-                if due and (app.state=='RUN' or self.live or changed):
+                if due and (app.state=='RUN' or changed):
                     self._paint_key=visual_key
                     self._next_paint=now+1/30
                     if app.state!='RUN':
@@ -1774,6 +2095,8 @@ class TrackerWindow:
                     image=self.display
                     motion=app.motion_text()
                     status=(self.rate_text if app.state=='RUN' else '')+app.message
+                    if isinstance(self.cap.cap,MvsCamera):
+                        status+=f'  |  MVS 采集帧号累计缺口 {self.cap.cap.missed}'
                     number,count=self.file_frame,len(app.frames)
                     self.state_lock.release()
                     acquired=False
@@ -1789,7 +2112,9 @@ class TrackerWindow:
             app=self.app
             self.diff_spin.configure(state='normal' if app.state in ('CALIB','POINTS') and not self.saving else 'disabled')
             for name,b in self.buttons.items():
-                enable=not self.saving
+                enable=not self.saving and (self.coord_panel is None or name in ('关闭','重新标记'))
+                if name.startswith('相机参数'):
+                    enable &= app.state=='CALIB' and not app.calib_frozen
                 if '前进' in name:
                     enable &= not self.live and not self.eof and app.state in ('CALIB','POINTS')
                 if name=='开始 / 继续':
@@ -1814,13 +2139,14 @@ class TrackerWindow:
 
 
 def main():
-    parser=argparse.ArgumentParser(description='视频追踪 v3.1.0')
+    parser=argparse.ArgumentParser(description='视频追踪 v3.1.3')
     parser.add_argument('--source',type=parse_source,default=None)
     parser.add_argument('--phone-fps',type=float)
     args=parser.parse_args()
     if args.phone_fps is not None and (not math.isfinite(args.phone_fps) or not 1<args.phone_fps<=240):
         parser.error('帧率必须大于 1 且不超过 240')
     source=args.source if args.source is not None else select_source()
+    cv2.setNumThreads(2)
     cap=open_source(source,args.phone_fps)
     try:
         if not cap.isOpened():

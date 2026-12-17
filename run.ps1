@@ -6,7 +6,7 @@ if (-not (Test-Path -LiteralPath $python)) {
     exit 1
 }
 # Locate the single application script without depending on console encoding.
-$app = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*v3.1.0.py')
-if ($app.Count -ne 1) { throw 'Expected exactly one v3.1.0 application script.' }
+$app = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*v3.1.3.py')
+if ($app.Count -ne 1) { throw 'Expected exactly one v3.1.3 application script.' }
 & $python $app[0].FullName
 exit $LASTEXITCODE
