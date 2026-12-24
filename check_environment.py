@@ -6,12 +6,14 @@ if '--python-only' in sys.argv:
     print('Python 3.12 (64-bit) OK')
     raise SystemExit(0)
 from importlib.metadata import version
+import av
+assert 'libx264' in av.codecs_available, 'H.264 encoder missing'
 import cv2
 import numpy as np
 import tkinter as tk
 
 assert sys.version_info[:2] == (3, 12) and struct.calcsize('P') == 8
-for name, expected in [('numpy', '2.5.4'), ('opencv-python', '5.0.0.93')]:
+for name, expected in [('av', '17.1.0'), ('numpy', '2.5.4'), ('opencv-python', '5.0.0.93')]:
     assert version(name) == expected, f'{name}: expected {expected}, got {version(name)}'
     print(f'{name}: {version(name)}')
 root = tk.Tk()

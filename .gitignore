@@ -11,3 +11,5 @@ dist/
 *.csv
 诊断_*.json
 诊断_*.png
+追踪启动器配置/
+*.part

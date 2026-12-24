@@ -1,3 +1,4 @@
+param([switch]$TrackerOnly)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
@@ -5,8 +6,8 @@ if (-not (Test-Path -LiteralPath $python)) {
     Write-Host 'Run setup.ps1 first.' -ForegroundColor Red
     exit 1
 }
-# Locate the single application script without depending on console encoding.
-$app = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*v3.1.3.py')
-if ($app.Count -ne 1) { throw 'Expected exactly one v3.1.3 application script.' }
+$version = if ($TrackerOnly) { 'v3.1.4' } else { 'v1.1.0' }
+$app = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter "*$version.py")
+if ($app.Count -ne 1) { throw "Expected exactly one $version application script." }
 & $python $app[0].FullName
 exit $LASTEXITCODE

@@ -879,7 +879,7 @@ def connection_error(exc):
 
 
 
-# v3.1.3：独立左侧工具栏、刚性位形约束和可恢复的导出。
+# v3.1.4：独立左侧工具栏、刚性位形约束和可恢复的导出。
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from datetime import datetime
@@ -1348,6 +1348,8 @@ class StableApp(App):
 
     def start(self):
         if self.state=='STOP':
+            if len(self.records)>=int(self.fps*MAX_SECONDS):
+                raise ValueError('本段已满，请保存后重新标记。')
             if self.tracking_lost:
                 raise ValueError('追踪已丢失，请点击重新标记。')
             # 同一追踪段暂停/继续不清空已有记录。
@@ -1404,6 +1406,9 @@ class StableApp(App):
                 self.records.append(row)  # 视频和 CSV 同时入队，严格一帧一行。
                 self.saved=False
         self.frame_id+=1
+        if len(self.records)>=int(self.fps*MAX_SECONDS):
+            self.state='STOP'
+            self.message='已达到单段 30 秒记录上限，追踪暂停。请保存后重新标记。'
         return self.frame
 
 
@@ -1449,75 +1454,143 @@ def draw_export_motion(image,row):
     return image
 
 
-def export_segment(frames, records, fps, folder):
-    if not frames or len(frames)!=len(records):
-        raise ValueError('没有可保存的记录，或视频帧与数据行不一致。')
-    stem='追踪_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-    folder=Path(folder)
-    video_path=folder/(stem+'.mp4')
-    csv_path=folder/(stem+'.csv')
-    first=cv2.imdecode(np.frombuffer(frames[0],np.uint8),1)
-    if first is None:
-        raise ValueError('第一帧解码失败')
-    height,width=first.shape[:2]
-    # 编码器要求偶数尺寸，必要时仅补一行/列，不缩放原画面。
-    size=(width+width%2,height+height%2)
-    writer=cv2.VideoWriter(str(video_path),cv2.VideoWriter_fourcc(*'mp4v'),fps,size)
-    if not writer.isOpened():
-        writer.release()
-        video_path=folder/(stem+'.avi')
-        writer=cv2.VideoWriter(str(video_path),cv2.VideoWriter_fourcc(*'MJPG'),fps,size)
-    if not writer.isOpened():
-        writer.release()
-        raise RuntimeError('MP4 和 AVI 写入器均无法打开，请选择可写目录并检查编码器。')
-    try:
-        for item,row in zip(frames,records):
-            image=cv2.imdecode(np.frombuffer(item,np.uint8),1)
-            if image is None or image.shape[:2]!=(height,width):
-                raise ValueError('保存帧损坏或分辨率不一致')
-            image=draw_export_motion(image,row)
-            writer.write(cv2.copyMakeBorder(image,0,size[1]-height,0,size[0]-width,cv2.BORDER_REPLICATE))
-    finally:
-        writer.release()
-    check=cv2.VideoCapture(str(video_path))
-    try:
-        ok,_=check.read()
-        count=int(check.get(cv2.CAP_PROP_FRAME_COUNT))
-        if not ok or count!=len(frames):
-            raise RuntimeError('视频导出完整性检查失败；内存记录仍保留，可以重试保存。')
-    finally:
-        check.release()
-    with csv_path.open('w',newline='',encoding='utf-8-sig') as f:
+def write_records(path, records):
+    partial=path.with_suffix('.csv.part')
+    with partial.open('x',newline='',encoding='utf-8-sig') as f:
         out=csv.writer(f)
         out.writerow(['time','p1_x','p1_y','p2_x','p2_y','p3_x','p3_y','center_x','center_y','theta','vx','vy','omega','p1_reliable','p2_reliable','p3_reliable','difference_span','difference_dt','velocity_valid','velocity_window_reliable'])
         out.writerows(records)
-    return video_path,csv_path
+        f.flush()
+        os.fsync(f.fileno())
+    partial.replace(path)
 
 
+def video_images(frames, records):
+    if not frames or len(frames)!=len(records):
+        raise ValueError('视频帧与数据行数量不符')
+    shape=None
+    for i,(item,row) in enumerate(zip(frames,records),1):
+        if hasattr(item,'result'):
+            item=item.result()
+        image=cv2.imdecode(np.frombuffer(item,np.uint8),1)
+        if image is None or (shape and image.shape!=shape):
+            raise ValueError(f'第 {i} 帧无法解码或尺寸不一致')
+        shape=image.shape
+        h,w=shape[:2]
+        image=draw_export_motion(image,row)
+        if h%2 or w%2:
+            image=cv2.copyMakeBorder(image,0,h%2,0,w%2,cv2.BORDER_REPLICATE)
+        yield image
 
-def export_bundle(frames,records,fps,folder,initial,diagnostics,before,failure):
-    # 即使第一帧就停止，也可保存诊断。先写诊断，视频编码失败不会丢失排查证据。
-    folder=Path(folder)
-    stem='诊断_v3.1.3_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-    info=folder/(stem+'.json')
-    with info.open('w',encoding='utf-8') as f:
-        json.dump({'initial':initial,'fps':fps,'frames':diagnostics},f,ensure_ascii=False,indent=2,allow_nan=False)
-    files=[info]
-    for name,frame in (('失败前一帧',before),('失败帧',failure)):
-        if frame is not None:
-            path=folder/(stem+'_'+name+'.png')
-            ok,encoded=cv2.imencode('.png',frame)
-            if not ok:
-                raise ValueError('诊断画面编码失败，JSON 已保存到 '+str(info))
-            path.write_bytes(encoded.tobytes())
-            files.append(path)
-    if frames:
+
+def export_video(frames,records,fps,base,progress):
+    from fractions import Fraction
+    from itertools import chain
+    try:
+        import av
+        h264='libx264' in av.codecs_available
+    except (ImportError,OSError):
+        h264=False
+    ext='.mp4' if h264 else '.avi'
+    final=base.with_suffix(ext)
+    temporary=base.with_suffix('.partial'+ext)
+    total=len(records)
+    images=video_images(frames,records)
+    first=next(images)
+    height,width=first.shape[:2]
+    def report(stage,i):
+        if i==1 or i%10==0 or i==total:
+            progress(f'CSV 已保存 · {stage} {i}/{total}（{i/total:.0%}）')
+    if h264:
+        # 每半秒写入一个独立片段，异常终止时已完成片段仍有索引。
+        rate=Fraction(str(fps)).limit_denominator(10000)
+        options={'movflags':'+frag_keyframe+empty_moov+default_base_moof','flush_packets':'1'}
+        with av.open(str(temporary),'w',format='mp4',options=options) as container:
+            stream=container.add_stream('libx264',rate=rate)
+            stream.width,stream.height=width,height
+            stream.pix_fmt='yuv420p'
+            stream.codec_context.gop_size=max(1,round(fps/2))
+            stream.options={'preset':'veryfast','crf':'17','tune':'zerolatency'}
+            for i,image in enumerate(chain((first,),images),1):
+                frame=av.VideoFrame.from_ndarray(image,format='bgr24')
+                frame.pts=i-1
+                frame.time_base=1/rate
+                for packet in stream.encode(frame):
+                    container.mux(packet)
+                report('编码 H.264',i)
+            for packet in stream.encode():
+                container.mux(packet)
+    else:
+        writer=cv2.VideoWriter(str(temporary),cv2.VideoWriter_fourcc(*'MJPG'),fps,(width,height))
         try:
-            files=list(export_segment(frames,records,fps,folder))+files
-        except Exception as exc:
-            raise RuntimeError(str(exc)+'\n诊断文件已保存：'+str(info)) from exc
-    return files
+            if not writer.isOpened():
+                raise RuntimeError('AVI 编码器不可用，请安装 av 或检查保存路径')
+            for i,image in enumerate(chain((first,),images),1):
+                writer.write(image)
+                report('编码 AVI',i)
+        finally:
+            writer.release()
+    check=cv2.VideoCapture(str(temporary))
+    try:
+        measured=check.get(cv2.CAP_PROP_FPS)
+        if not check.isOpened() or not math.isclose(measured,fps,rel_tol=.001,abs_tol=.002):
+            raise RuntimeError(f'视频打开或帧率校验失败：{measured:g} / {fps:g}')
+        for i in range(1,total+1):
+            ok,img=check.read()
+            if not ok or img.shape[:2]!=(height,width):
+                raise RuntimeError(f'第 {i} 帧回读失败')
+            report('逐帧校验',i)
+        if check.read()[0]:
+            raise RuntimeError('视频帧数多于数据行数')
+    finally:
+        check.release()
+    temporary.replace(final)
+    return final
 
+
+def export_segment(frames,records,fps,folder):
+    files=export_bundle(frames,records,fps,folder,None,(),None,None)
+    return tuple(files)
+
+
+def export_bundle(frames,records,fps,folder,initial,diagnostics,before,failure,progress=lambda text:None):
+    folder=Path(folder)
+    stamp=datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+    base=folder/('追踪_'+stamp)
+    files=[]
+    errors=[]
+    if records:
+        progress('正在保存 CSV…')
+        path=base.with_suffix('.csv')
+        write_records(path,records)
+        files.append(path)
+    if initial is not None:
+        progress('正在保存诊断…')
+        stem='诊断_v3.1.4_'+stamp
+        try:
+            info=folder/(stem+'.json')
+            temp=info.with_suffix('.json.part')
+            with temp.open('x',encoding='utf-8') as f:
+                json.dump({'initial':initial,'fps':fps,'frames':diagnostics},f,ensure_ascii=False,allow_nan=False)
+            temp.replace(info)
+            files.append(info)
+            for name,frame in (('失败前一帧',before),('失败帧',failure)):
+                if frame is not None:
+                    path=folder/(stem+'_'+name+'.png')
+                    ok,encoded=cv2.imencode('.png',frame)
+                    if not ok:raise ValueError('诊断图像编码失败')
+                    path.write_bytes(encoded.tobytes())
+                    files.append(path)
+        except Exception as exc:
+            errors.append('诊断：'+str(exc))
+    if records or frames:
+        try:
+            files.insert(0,export_video(frames,records,fps,base,progress))
+        except Exception as exc:
+            errors.append('视频：'+str(exc))
+    if errors:
+        raise RuntimeError('\n'.join(errors+['已保存：',*map(str,files),'内存记录已保留，可重试。']))
+    return files
 
 
 from concurrent.futures import ThreadPoolExecutor
@@ -1604,7 +1677,7 @@ class TrackerWindow:
         self.app=StableApp(first,fps)
         self.app.live_source=live
         self.root=tk.Tk()
-        self.root.title('视频追踪 v3.1.3 · 刚性三点追踪')
+        self.root.title('视频追踪 v3.1.4 · 刚性三点追踪')
         self.root.geometry('1280x820')
         self.root.configure(bg='#111827')
         self.root.minsize(880,640)
@@ -1645,7 +1718,7 @@ class TrackerWindow:
         scroller.bind('<Configure>',lambda e:scroller.itemconfigure(slot,width=e.width))
         def label(text):
             tk.Label(side,text=text,bg='#1e293b',fg='#cbd5e1',anchor='w',font=('Microsoft YaHei UI',10)).pack(fill='x',pady=(8,3))
-        tk.Label(side,text='视频追踪  v3.1.3',bg='#1e293b',fg='white',font=('Microsoft YaHei UI',17,'bold')).pack(anchor='w',pady=(0,12))
+        tk.Label(side,text='视频追踪  v3.1.4',bg='#1e293b',fg='white',font=('Microsoft YaHei UI',17,'bold')).pack(anchor='w',pady=(0,12))
         self.buttons={}
         def button(name,command,accent=False):
             b=ttk.Button(side,text=name,command=lambda:self.action(command),style='Accent.TButton' if accent else 'TButton')
@@ -1703,10 +1776,10 @@ class TrackerWindow:
         self.canvas.bind('<B1-Motion>',lambda e:self.mouse(e,cv2.EVENT_MOUSEMOVE))
         self.root.bind('<ButtonRelease-1>',lambda e:setattr(self.app,'drag',None))
         self.root.protocol('WM_DELETE_WINDOW',self.close)
-        self.root.after(100,self.fit)
+        self.fit_timer=self.root.after(100,self.fit)
         self.worker=threading.Thread(target=self.tracking_loop,name='continuous-tracking',daemon=False)
         self.worker.start()
-        self.root.after(30,self.tick)
+        self.tick_timer=self.root.after(30,self.tick)
 
     def tracking_loop(self):
         while not self.worker_stop.is_set():
@@ -1993,7 +2066,8 @@ class TrackerWindow:
         folder=filedialog.askdirectory(title='选择视频和 CSV 保存目录',parent=self.root)
         if not folder:
             return
-        frames=tuple(f.result() if hasattr(f,"result") else f for f in self.app.frames)
+        frames=tuple(self.app.frames)
+        fps=self.app.fps
         records=tuple(tuple(r) for r in self.app.records)
         tracker=self.app.tracker
         diagnostics=tuple(tracker.diagnostics) if tracker else ()
@@ -2001,14 +2075,21 @@ class TrackerWindow:
         failure=tracker.failure_frame.copy() if tracker and tracker.failure_frame is not None else None
         before=tracker.previous_raw.copy() if failure is not None else None
         self.saving=True
-        self.status.set('正在导出视频和 CSV，请稍候…')
+        self.save_progress='正在保存 CSV…'
+        self.status.set(self.save_progress)
         def work():
             try:
-                result=export_bundle(frames,records,self.app.fps,folder,initial,diagnostics,before,failure)
+                result=export_bundle(frames,records,fps,folder,initial,diagnostics,before,failure,
+                                     lambda text:setattr(self,'save_progress',text))
                 self.results.put((True,result))
             except Exception as exc:
                 self.results.put((False,str(exc)))
-        threading.Thread(target=work,daemon=True).start()
+        self.export_thread=threading.Thread(target=work,name='export',daemon=False)
+        try:
+            self.export_thread.start()
+        except Exception:
+            self.saving=False
+            raise
 
     def close(self):
         if self.saving:
@@ -2019,6 +2100,8 @@ class TrackerWindow:
         if self.closed:
             return
         self.closed=True
+        self.root.after_cancel(self.tick_timer)
+        self.root.after_cancel(self.fit_timer)
         self.worker_stop.set()
         self.cap.stop_event.set()
         self.status.set('正在停止读取与追踪，请稍候…')
@@ -2049,7 +2132,9 @@ class TrackerWindow:
                 return
             if self.saving:
                 try:
+                    self.status.set(self.save_progress)
                     ok,result=self.results.get_nowait()
+                    self._paint_key=None
                     self.saving=False
                     if ok:
                         self.app.saved=True
@@ -2066,7 +2151,7 @@ class TrackerWindow:
                     self.apply_required()
                 except (ValueError,tk.TclError):
                     pass  # 编辑数字期间暂用上一次有效设置。
-                if self.live and app.state!='RUN':
+                if self.live and app.state!='RUN' and not app.tracking_lost:
                     ok,frame=self.cap.poll()
                     # 没有新帧时仍须刷新角点、三点和工具栏。
                     if ok is None:
@@ -2118,7 +2203,7 @@ class TrackerWindow:
                 if '前进' in name:
                     enable &= not self.live and not self.eof and app.state in ('CALIB','POINTS')
                 if name=='开始 / 继续':
-                    enable &= app.state=='STOP' and not app.tracking_lost and not self.eof
+                    enable &= app.state=='STOP' and not app.tracking_lost and not self.eof and len(app.records)<int(app.fps*MAX_SECONDS)
                 if name=='确认 / 开始标定':
                     enable &= app.state in ('CALIB','POINTS')
                 b.configure(state='normal' if enable else 'disabled')
@@ -2135,11 +2220,11 @@ class TrackerWindow:
                 period=1/30
                 spent=time.perf_counter()-tick_started
                 delay=max(1,int(round((period-spent)*1000)))
-                self.root.after(delay,self.tick)
+                self.tick_timer=self.root.after(delay,self.tick)
 
 
 def main():
-    parser=argparse.ArgumentParser(description='视频追踪 v3.1.3')
+    parser=argparse.ArgumentParser(description='视频追踪 v3.1.4')
     parser.add_argument('--source',type=parse_source,default=None)
     parser.add_argument('--phone-fps',type=float)
     args=parser.parse_args()
@@ -2165,6 +2250,8 @@ def main():
             window.worker_stop.set()
             cap.stop_event.set()
             window.worker.join()
+            if getattr(window,'export_thread',None) and window.export_thread.is_alive():
+                window.export_thread.join()
             window.pipeline.close()
             del window
             import gc
