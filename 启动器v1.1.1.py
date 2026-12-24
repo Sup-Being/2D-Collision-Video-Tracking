@@ -1,4 +1,4 @@
-"""追踪启动器 v1.1.0。与视频追踪v3.1.4.py 放在同一目录。"""
+"""追踪启动器 v1.1.1。与视频追踪v3.2.0.py 放在同一目录。"""
 import sys, os, json, math, subprocess, importlib.util, tempfile
 from pathlib import Path
 HERE=Path(__file__).resolve().parent
@@ -64,7 +64,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from urllib.parse import urlsplit
 
-TRACK=HERE/'视频追踪v3.1.4.py'
+TRACK=HERE/'视频追踪v3.2.0.py'
 LEGACY=HERE/'追踪启动器配置'/'上次实验.json'
 DEFAULT=LEGACY.with_name('上次四角标定.json')
 KINDS=('海康 MVS USB','本地视频','普通摄像头','网络摄像头')
@@ -138,7 +138,7 @@ def window_type(t):
             self.diff_value.set(str(c['span']))
             h,w=self.app.clean_frame.shape[:2]
             self.app.corners=[list(row) for row in c['corners']]
-            self.root.title('视频追踪 v3.1.4  ·  '+path.stem+'  '+getattr(t,'calibration_info',''))
+            self.root.title('视频追踪 v3.2.0  ·  '+path.stem+'  '+getattr(t,'calibration_info',''))
             # 仅完成标定。圆盘的位置、半径与开始时机完全交给原追踪窗口。
             self.action(self.apply_corners)
 
@@ -149,7 +149,7 @@ def window_type(t):
                     entry.insert(0,str(value))
             super().accept_coordinates()
             if self.app.state=='POINTS':
-                self.app.message='四角已标定。请手动调整三角形和三个圆，使其对准圆盘标记，再点击「确认 / 开始标定」开始追踪。'
+                self.app.message='四角已标定。按住左键圈住圆盘上的三个标记，松开识别，核对后点击「确认三点并追踪」。'
     return Experiment
 
 class Picker:
@@ -190,11 +190,11 @@ class Picker:
                 if c['world']:e.insert(0,str(c['world'][i][j]))
                 pair.append(e)
             self.world.append(pair)
-        ttk.Label(side,text='拖动可修正角点。圆盘在下一步手动标记。',wraplength=220).pack(pady=5)
+        ttk.Label(side,text='拖动可修正角点。圆盘在下一步圈选。',wraplength=220).pack(pady=5)
         row([('适应窗口',self.fit),('放大',lambda:self.zoom(1.4)),('缩小',lambda:self.zoom(1/1.4))])
         self.note=tk.StringVar(value='分辨率已变化，请重新点选。' if bad else '画面已固定。右键可撤销上一点。')
         ttk.Label(side,textvariable=self.note,foreground='#485e79',wraplength=238).pack(anchor='w',pady=6)
-        ttk.Button(side,text='保存四角，手动标记圆盘',command=lambda:self.finish(True)).pack(fill='x',pady=4,ipady=5)
+        ttk.Button(side,text='保存四角，圈选圆盘',command=lambda:self.finish(True)).pack(fill='x',pady=4,ipady=5)
         ttk.Button(side,text='仅保存标定，返回启动器',command=lambda:self.finish(False)).pack(fill='x')
         holder=ttk.Frame(root);holder.pack(fill='both',expand=True)
         self.cv=tk.Canvas(holder,bg='#101928',highlightthickness=0,cursor='crosshair')
@@ -383,7 +383,7 @@ def launch(path,auto):
 class Launcher:
     def __init__(self,root):
         self.root=root
-        root.title('追踪启动器 v1.1.0')
+        root.title('追踪启动器 v1.1.1')
         root.resizable(False,False)
         style=ttk.Style(root);style.theme_use('clam')
         style.configure('.',font=('Microsoft YaHei UI',10))
@@ -425,7 +425,7 @@ class Launcher:
         self.summary=tk.StringVar()
         ttk.Label(geom,textvariable=self.summary,foreground='#175993').pack(anchor='w',pady=6)
         ttk.Label(geom,text='① 打开首帧，依次点选左上、右上、右下、左下。').pack(anchor='w')
-        ttk.Label(geom,text='② 输入实际坐标（mm），保存后进入原追踪窗口，手动标记圆盘。').pack(anchor='w',pady=5)
+        ttk.Label(geom,text='② 输入实际坐标（mm），保存后进入原追踪窗口，圈选圆盘。').pack(anchor='w',pady=5)
         ttk.Label(geom,text='③ 下次可直接复用；若位置变化，重新打开首帧拖动调整。').pack(anchor='w')
         label(cam,'全局设置：标定图、自动启动和追踪共用相机参数。',0,0,4)
         ttk.Checkbutton(cam,text='启用帧率限制',variable=self.vars['limit']).grid(row=1,column=0,sticky='w')
@@ -446,7 +446,7 @@ class Launcher:
         foot.columnconfigure(0,weight=1)
         ttk.Label(foot,textvariable=self.note,wraplength=380,foreground='#175993').grid(row=0,column=0,sticky='w')
         btn(foot,'打开首帧标定四角',lambda:self.run(False),1)
-        btn(foot,'复用四角，手动标记圆盘',lambda:self.run(True),2,style='Run.TButton')
+        btn(foot,'复用四角，圈选圆盘',lambda:self.run(True),2,style='Run.TButton')
         self.path=DEFAULT
         self.fill(defaults())
         if DEFAULT.exists():self.load(DEFAULT)

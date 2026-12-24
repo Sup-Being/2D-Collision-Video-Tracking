@@ -879,7 +879,7 @@ def connection_error(exc):
 
 
 
-# v3.1.4：独立左侧工具栏、刚性位形约束和可恢复的导出。
+# v3.2.0：独立左侧工具栏、刚性位形约束和可恢复的导出。
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from datetime import datetime
@@ -889,9 +889,84 @@ import json
 from itertools import combinations
 
 
+def find_markers(frame, outline):
+    """只在手绘多边形内比较颜色边界，返回原图中心、半径及遮罩。"""
+    poly=np.asarray(outline,np.int32)
+    if len(poly)<3 or abs(cv2.contourArea(poly))<150:
+        raise ValueError('圈选过小，请按住左键围住三个标记。')
+    x0,y0,w,h=cv2.boundingRect(poly)
+    mask=np.zeros((h,w),np.uint8)
+    cv2.fillPoly(mask,[poly-(np.array([x0,y0],np.int32))],255)
+    patch=cv2.bitwise_and(frame[y0:y0+h,x0:x0+w],frame[y0:y0+h,x0:x0+w],mask=mask)
+    lab=cv2.cvtColor(patch,cv2.COLOR_BGR2LAB)
+    inner=cv2.erode(mask,np.ones((5,5),np.uint8),borderType=cv2.BORDER_CONSTANT,borderValue=0)
+    items=[]
+    total=cv2.countNonZero(mask)
+    for plane in cv2.split(cv2.GaussianBlur(lab,(5,5),1)):
+        edges=cv2.Canny(plane,24,60,L2gradient=True)
+        edges=cv2.bitwise_and(edges,inner)
+        # 模糊边界可能不闭合；用圈内自适应阈值补充封闭轮廓。
+        level,_=cv2.threshold(plane[inner>0],0,255,cv2.THRESH_BINARY+cv2.THRESH_OTSU)
+        contours=[]
+        for binary in (edges,cv2.compare(plane,level,cv2.CMP_GT),cv2.compare(plane,level,cv2.CMP_LE)):
+            contours.extend(cv2.findContours(binary & inner,cv2.RETR_LIST,cv2.CHAIN_APPROX_SIMPLE)[0])
+        for shape in contours:
+            area=cv2.contourArea(shape)
+            if not 15<=area<=total*.14:continue
+            per=cv2.arcLength(shape,True)
+            circ=4*math.pi*area/(per*per)
+            if circ<.55:continue
+            x,y,bw,bh=cv2.boundingRect(shape)
+            if max(bw,bh)>1.9*min(bw,bh):continue
+            m=cv2.moments(shape)
+            cx,cy=m['m10']/area,m['m01']/area
+            r=math.sqrt(area/math.pi)
+            if cv2.pointPolygonTest(poly,(cx+x0,cy+y0),True)<r+1:continue
+            k=math.ceil(1.65*r)
+            sy,sx=np.s_[max(0,int(cy)-k):min(h,int(cy)+k+1),max(0,int(cx)-k):min(w,int(cx)+k+1)]
+            yy,xx=np.ogrid[sy,sx]
+            d=((xx-cx)**2+(yy-cy)**2)/(r*r)
+            ring=(d>1.45)&(d<2.65)&(mask[sy,sx]>0)
+            if ring.sum()<10:continue
+            samples=lab[sy,sx]
+            color=np.median(samples[d<.38],axis=0)
+            contrast=np.linalg.norm(color-np.median(samples[ring],axis=0))
+            if contrast<20:continue
+            score=circ+.6*min(contrast/90,1)
+            items.append((score,np.array([cx+x0,cy+y0]),r,color))
+    distinct=[]
+    for item in sorted(items,key=lambda d:-d[0]):
+        if all(math.dist(item[1],p[1])>max(item[2],p[2]) for p in distinct):
+            distinct.append(item)
+        if len(distinct)==24:break
+    choices=[]
+    for group in combinations(distinct,3):
+        pts=np.array([a[1] for a in group],np.float32)
+        radii=[a[2] for a in group]
+        sides=[math.dist(a[1],b[1]) for a,b in combinations(group,2)]
+        if min(sides)<2.2*max(radii) or max(radii)>min(radii)*1.85:continue
+        ratio=min(sides)/max(sides)
+        if cv2.contourArea(pts)<.09*max(sides)**2:continue
+        spread=max(math.dist(a[3],b[3]) for a,b in combinations(group,2))
+        score=sum(a[0] for a in group)/3+.55*ratio+.45*min(radii)/max(radii)-.25*min(1,spread/80)
+        choices.append((score,group))
+    choices.sort(key=lambda a:-a[0])
+    if not choices:
+        raise ValueError('未找到三个清晰且独立的圆形标记。请重新圈选，边缘留出少量空白。')
+    if len(choices)>1 and choices[0][0]-choices[1][0]<.09:
+        raise ValueError('圈内有多组三点难以区分，请排除干扰后重圈。')
+    group=choices[0][1]
+    center=np.mean([a[1] for a in group],axis=0)
+    ordered=sorted(group,key=lambda a:math.atan2(*(a[1]-center)[::-1]))
+    i=min(range(3),key=lambda j:ordered[j][1][1])
+    ordered=ordered[i:]+ordered[:i]
+    return [a[1].tolist() for a in ordered],[max(3,round(a[2])) for a in ordered],(x0,y0,mask)
+
+
+
 class RigidTracker:
     """取样颜色标记检测负责图像证据，光流负责定位引导，刚性拟合负责位形。"""
-    def __init__(self, frame, points, h, radii):
+    def __init__(self, frame, points, h, radii, roi=None):
         self.h=np.asarray(h,np.float64)
         self.inv=np.linalg.inv(self.h)
         self.radii=np.asarray(radii,float)
@@ -902,10 +977,20 @@ class RigidTracker:
         self.velocity=np.zeros((3,2),np.float32)
         self.pending=np.zeros(3,bool)
         self.areas=np.ones(3)
-        hsv=cv2.cvtColor(frame,cv2.COLOR_BGR2HSV)
-        self.color_profiles=[self.sample_color(hsv,p) for p in self.pixel]
+        self.roi=roi
+        if roi is not None:
+            x,y,mask=roi
+            rh,rw=mask.shape
+            crop=frame[y:y+rh,x:x+rw]
+            hsv=cv2.cvtColor(cv2.bitwise_and(crop,crop,mask=mask),cv2.COLOR_BGR2HSV)
+            sample_points=self.pixel-[x,y]
+        else:
+            hsv=cv2.cvtColor(frame,cv2.COLOR_BGR2HSV)
+            sample_points=self.pixel
+        self.color_profiles=[self.sample_color(hsv,p) for p in sample_points]
         self.ranges=[self.hsv_ranges(p) for p in self.color_profiles]
         detections=self.detect_regions(frame,[(p,max(20,float(r)*1.6)) for p,r in zip(self.pixel,self.radii)])
+        self.roi=None  # 仅初始化限于圈内，运动后按跟踪点搜索。
         picked=[]
         for i,p in enumerate(self.pixel):
             options=sorted([(np.linalg.norm(d['p']-p),j) for j,d in enumerate(detections)
@@ -964,13 +1049,14 @@ class RigidTracker:
                  (hi-1,math.floor(p['s_high']),math.floor(p['v_high'])))
                 for lo,hi in zip(edges[::2],edges[1::2])]
 
-    def detect(self,hsv,initial=False,area_limit=None):
+    def detect(self,hsv,initial=False,area_limit=None,valid=None):
         masks=[]
         for ranges in self.ranges:
             mask=cv2.inRange(hsv,*ranges[0])
             for limits in ranges[1:]: cv2.bitwise_or(mask,cv2.inRange(hsv,*limits),dst=mask)
             masks.append(mask.view(np.bool_))
         mask=np.logical_or.reduce(masks).astype(np.uint8)*255
+        if valid is not None:mask &= valid
         n,labels,stats,centers=cv2.connectedComponentsWithStats(mask,8)
         result=[]
         hh,ww=mask.shape
@@ -1006,8 +1092,16 @@ class RigidTracker:
             boxes.append(box)
         result=[]
         for x0,y0,x1,y1 in boxes:
-            hsv=cv2.cvtColor(frame[y0:y1,x0:x1],cv2.COLOR_BGR2HSV)
-            for detection in self.detect(hsv,area_limit=max(1000,hh*ww*.002)):
+            valid=None
+            if self.roi is not None:
+                x,y,mask=self.roi
+                x0,y0=max(x0,x),max(y0,y)
+                x1,y1=min(x1,x+mask.shape[1]),min(y1,y+mask.shape[0])
+                valid=mask[y0-y:y1-y,x0-x:x1-x]
+            patch=frame[y0:y1,x0:x1]
+            if valid is not None:patch=cv2.bitwise_and(patch,patch,mask=valid)
+            hsv=cv2.cvtColor(patch,cv2.COLOR_BGR2HSV)
+            for detection in self.detect(hsv,area_limit=max(1000,hh*ww*.002),valid=valid):
                 detection['p']+=np.array([x0,y0],np.float32)
                 result.append(detection)
         self.last_regions=boxes
@@ -1288,6 +1382,9 @@ class StableApp(App):
         self.corners=[[ww*.1,hh*.1],[ww*.9,hh*.1],[ww*.9,hh*.9],[ww*.1,hh*.9]]
         self.drag=None
         self.calib_frozen=False
+        self.outline=[]
+        self.proposal=None
+        self.drawing=False
         self.message='拖动四角：1左上、2右上、3右下、4左下；首次拖动冻结画面，调整后点击确认。'
 
     def validate_corners(self):
@@ -1318,7 +1415,14 @@ class StableApp(App):
 
     def mouse(self, event, x, y):
         if self.state == 'POINTS':
-            self.template_mouse(event,x,y)
+            if event==cv2.EVENT_LBUTTONDOWN:
+                self.new_selection()
+                self.outline=[(x,y)]
+                self.drawing=True
+            elif event==cv2.EVENT_MOUSEMOVE and self.drawing:
+                if math.dist(self.outline[-1],(x,y))>=2:self.outline.append((x,y))
+            elif event==cv2.EVENT_LBUTTONUP and self.drawing:
+                self.finish_selection()
         elif self.state == 'CALIB':
             if event==cv2.EVENT_LBUTTONDOWN:
                 distances=np.linalg.norm(np.asarray(self.corners)-[x,y],axis=1)
@@ -1333,10 +1437,36 @@ class StableApp(App):
             elif event==cv2.EVENT_LBUTTONUP:
                 self.drag=None
 
+    def new_selection(self):
+        self.drag=None
+        self.points=[]
+        self.radii=[]
+        self.proposal=None
+        self.outline=[]
+        self.drawing=False
+        self.message='按住鼠标左键，沿圆盘外围圈住三个标记，松开后识别。'
+
+    def finish_selection(self):
+        self.drawing=False
+        try:
+            pts,radii,roi=find_markers(self.clean_frame,self.outline)
+            proposal=RigidTracker(self.clean_frame,pts,self.h,radii,roi)
+            if any(math.dist(q,p)>max(2,.55*r) for q,p,r in zip(proposal.pixel,pts,radii)):
+                raise ValueError('颜色中心与边界不符，请避开反光并重圈。')
+            self.points=proposal.pixel.tolist()
+            self.radii=radii
+            proposal.initial['selection']=[list(p) for p in self.outline]
+            self.proposal=proposal
+            self.message='已识别 3 点，尚未追踪。请核对圆心和编号，正确后点击「确认三点并追踪」，或直接重圈。'
+        except (ValueError,cv2.error,np.linalg.LinAlgError) as exc:
+            self.message='识别未通过：'+str(exc)+' 可直接重圈。'
+
     def confirm(self):
         if self.state == 'POINTS':
+            if self.proposal is None:raise ValueError('请先圈选并识别三个标记。')
             motion=CenteredMotion(self.diff_span,self.fps)
-            self.tracker = RigidTracker(self.clean_frame, self.points, self.h, self.radii)
+            self.tracker=self.proposal
+            self.proposal=None
             self.motion=motion
             self.tracker.initial.update({'difference_span':self.diff_span,'sample_dt':1/self.fps,
                                          'difference_dt':self.diff_span/self.fps,'time_basis':'nominal_fps',
@@ -1357,6 +1487,19 @@ class StableApp(App):
             self.message='继续追踪'
 
     def idle_image(self):
+        if self.state=='POINTS':
+            out=self.clean_frame.copy()
+            if len(self.outline)>1:
+                cv2.polylines(out,[np.int32(self.outline)],not self.drawing,(245,210,50),2,cv2.LINE_AA)
+            if self.proposal is not None:
+                pts=np.rint(self.points).astype(np.int32)
+                cv2.polylines(out,[pts],True,(100,240,200),1,cv2.LINE_AA)
+                for i,(p,r) in enumerate(zip(pts,self.radii),1):
+                    cv2.circle(out,tuple(p),r,(0,255,255),2,cv2.LINE_AA)
+                    cv2.drawMarker(out,tuple(p),(0,255,255),cv2.MARKER_CROSS,7,1)
+                    for color,thick in [((0,0,0),4),((0,255,255),2)]:
+                        cv2.putText(out,str(i),(p[0]+r+3,p[1]-5),cv2.FONT_HERSHEY_SIMPLEX,.7,color,thick,cv2.LINE_AA)
+            return out
         original = self.frame
         self.frame = self.clean_frame
         try:
@@ -1566,7 +1709,7 @@ def export_bundle(frames,records,fps,folder,initial,diagnostics,before,failure,p
         files.append(path)
     if initial is not None:
         progress('正在保存诊断…')
-        stem='诊断_v3.1.4_'+stamp
+        stem='诊断_v3.2.0_'+stamp
         try:
             info=folder/(stem+'.json')
             temp=info.with_suffix('.json.part')
@@ -1677,7 +1820,7 @@ class TrackerWindow:
         self.app=StableApp(first,fps)
         self.app.live_source=live
         self.root=tk.Tk()
-        self.root.title('视频追踪 v3.1.4 · 刚性三点追踪')
+        self.root.title('视频追踪 v3.2.0 · 刚性三点追踪')
         self.root.geometry('1280x820')
         self.root.configure(bg='#111827')
         self.root.minsize(880,640)
@@ -1718,7 +1861,7 @@ class TrackerWindow:
         scroller.bind('<Configure>',lambda e:scroller.itemconfigure(slot,width=e.width))
         def label(text):
             tk.Label(side,text=text,bg='#1e293b',fg='#cbd5e1',anchor='w',font=('Microsoft YaHei UI',10)).pack(fill='x',pady=(8,3))
-        tk.Label(side,text='视频追踪  v3.1.4',bg='#1e293b',fg='white',font=('Microsoft YaHei UI',17,'bold')).pack(anchor='w',pady=(0,12))
+        tk.Label(side,text='视频追踪  v3.2.0',bg='#1e293b',fg='white',font=('Microsoft YaHei UI',17,'bold')).pack(anchor='w',pady=(0,12))
         self.buttons={}
         def button(name,command,accent=False):
             b=ttk.Button(side,text=name,command=lambda:self.action(command),style='Accent.TButton' if accent else 'TButton')
@@ -1752,7 +1895,7 @@ class TrackerWindow:
             button('手机照明 · 开',lambda:self.lights.request(True))
             button('手机照明 · 关',lambda:self.lights.request(False))
         button('关闭',self.close)
-        label('绿色：可靠  蓝色：待恢复\n橙色：仅预测\n确认时取中心半径2像素颜色\n请将圆心放在标记内部')
+        label('绿色：可靠  蓝色：待恢复\n橙色：仅预测\n圈选圆盘后检查黄色圆心\n确认前可直接重新圈选')
         self.info=tk.StringVar()
         tk.Label(side,textvariable=self.info,bg='#1e293b',fg='#94a3b8',justify='left',wraplength=215).pack(fill='x',pady=8)
         right=tk.Frame(self.root,bg='#111827')
@@ -1774,7 +1917,7 @@ class TrackerWindow:
         self.item=self.canvas.create_image(0,0,anchor='nw')
         self.canvas.bind('<ButtonPress-1>',lambda e:self.mouse(e,cv2.EVENT_LBUTTONDOWN))
         self.canvas.bind('<B1-Motion>',lambda e:self.mouse(e,cv2.EVENT_MOUSEMOVE))
-        self.root.bind('<ButtonRelease-1>',lambda e:setattr(self.app,'drag',None))
+        self.root.bind('<ButtonRelease-1>',self.end_drag)
         self.root.protocol('WM_DELETE_WINDOW',self.close)
         self.fit_timer=self.root.after(100,self.fit)
         self.worker=threading.Thread(target=self.tracking_loop,name='continuous-tracking',daemon=False)
@@ -1949,6 +2092,12 @@ class TrackerWindow:
         h,w=self.app.frame.shape[:2]
         self.zoom.set(max(5,min(100,int(100*min(max(1,self.canvas.winfo_width()-20)/w,max(1,self.canvas.winfo_height()-20)/h)))))
 
+    def end_drag(self,e):
+        self.app.drag=None
+        if self.app.state=='POINTS' and self.app.drawing:
+            self.app.finish_selection()
+            self._paint_key=None
+
     def mouse(self,e,event):
         if self.coord_panel is not None or self.saving or self.app.state=='RUN':
             return
@@ -2027,7 +2176,7 @@ class TrackerWindow:
         app.input_thread=None
         app.state='WORLD_INPUT'
         app.poll_coordinate_input()
-        app.message='拖三角形内部平移；拖 SCALE 缩放、ROTATE 旋转；拖圆心拉伸，圆周调半径；完成后确认。'
+        app.new_selection()
 
     def apply_required(self):
         value=int(self.required.get())
@@ -2056,7 +2205,7 @@ class TrackerWindow:
         if self.app.state=='CALIB':
             self.app.init_corners()
         else:
-            self.app.drag=None
+            self.app.new_selection()
 
     def save(self):
         self.app.stop()
@@ -2167,7 +2316,7 @@ class TrackerWindow:
                         app.message='视频连接中断，已有结果可保存'
                 now=time.perf_counter()
                 visual_key=(app.state, id(app.clean_frame), self.zoom.get(),
-                            repr(app.points), repr(app.corners), repr(getattr(app,'radii',())), app.message)
+                            len(app.outline), app.drawing, repr(app.points), repr(app.corners), repr(getattr(app,'radii',())), app.message)
                 due=now>=getattr(self,'_next_paint',0)
                 changed=visual_key!=getattr(self,'_paint_key',None)
                 if due and (app.state=='RUN' or changed):
@@ -2205,7 +2354,8 @@ class TrackerWindow:
                 if name=='开始 / 继续':
                     enable &= app.state=='STOP' and not app.tracking_lost and not self.eof and len(app.records)<int(app.fps*MAX_SECONDS)
                 if name=='确认 / 开始标定':
-                    enable &= app.state in ('CALIB','POINTS')
+                    b.configure(text='确认三点并追踪' if app.state=='POINTS' else name)
+                    enable &= app.state=='CALIB' or (app.state=='POINTS' and app.proposal is not None)
                 b.configure(state='normal' if enable else 'disabled')
         except Exception as exc:
             self.app.state='STOP'; self.app.tracking_lost=True
@@ -2224,7 +2374,7 @@ class TrackerWindow:
 
 
 def main():
-    parser=argparse.ArgumentParser(description='视频追踪 v3.1.4')
+    parser=argparse.ArgumentParser(description='视频追踪 v3.2.0')
     parser.add_argument('--source',type=parse_source,default=None)
     parser.add_argument('--phone-fps',type=float)
     args=parser.parse_args()
