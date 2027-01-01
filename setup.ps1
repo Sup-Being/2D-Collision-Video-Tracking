@@ -1,6 +1,7 @@
 param(
     [string]$PythonExe = '',
-    [switch]$Launch
+    [switch]$Launch,
+    [switch]$MultiDisc
 )
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
@@ -29,11 +30,18 @@ try {
         Invoke-Checked $basePython @('-m', 'venv', '.venv')
     }
     Invoke-Checked $venvPython @('check_environment.py', '--python-only')
-    Invoke-Checked $venvPython @('-m', 'pip', 'install', '--only-binary=:all:', '-r', 'requirements.txt')
+    $requirements = if ($MultiDisc) { 'requirements-multidisc.txt' } else { 'requirements.txt' }
+    Invoke-Checked $venvPython @('-m', 'pip', 'install', '--only-binary=:all:', '-r', $requirements)
     Invoke-Checked $venvPython @('-m', 'pip', 'check')
-    Invoke-Checked $venvPython @('check_environment.py')
-    Write-Host 'Setup complete. Start with: powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1' -ForegroundColor Green
-    if ($Launch) { & (Join-Path $PSScriptRoot 'run.ps1'); exit $LASTEXITCODE }
+    $checks = @('check_environment.py')
+    $suffix = ''
+    if ($MultiDisc) {
+        $checks += '--multi-disc'
+        $suffix = ' -MultiDisc'
+    }
+    Invoke-Checked $venvPython $checks
+    Write-Host "Setup complete. Start with: powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1$suffix" -ForegroundColor Green
+    if ($Launch) { & (Join-Path $PSScriptRoot 'run.ps1') -MultiDisc:$MultiDisc; exit $LASTEXITCODE }
 } catch {
     Write-Host "Setup failed: $_" -ForegroundColor Red
     exit 1

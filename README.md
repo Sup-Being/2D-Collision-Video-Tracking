@@ -1,5 +1,8 @@
 # 视频追踪 v3.4.0 与启动器 v1.1.4
 
+> **可选：[多盘直选与同步轨迹](多盘版使用说明.md)**。在实时画面上逐个点选圆盘，正式记录时同步显示按自转角速度着色的中心轨迹。首次运行
+> `powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -MultiDisc -Launch`，以后双击 **启动多盘版.cmd**。不加 `-MultiDisc` 仍使用原版，不需要 Matplotlib。
+
 ## 1. 项目的目的
 
 本项目用于二维碰撞与平面运动实验，将视频中物体的运动转换为位置、速度和角速度数据。

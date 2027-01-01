@@ -18,6 +18,15 @@ for name, expected in [('av', '17.1.0'), ('numpy', '2.5.4'), ('opencv-python', '
     print(f'{name}: {version(name)}')
 root = tk.Tk()
 root.withdraw()
+if '--multi-disc' in sys.argv:
+    from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+    from matplotlib.figure import Figure
+
+    assert version('matplotlib') == '3.11.2', 'matplotlib 3.11.2 required'
+    canvas = FigureCanvasTkAgg(Figure(figsize=(1, 1)), master=root)
+    canvas.draw()
+    canvas.get_tk_widget().destroy()
+    print('Matplotlib and TkAgg checks passed.')
 root.update_idletasks()
 root.destroy()
 image = np.zeros((32, 32, 3), np.uint8)
