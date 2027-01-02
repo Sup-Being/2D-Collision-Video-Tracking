@@ -45,7 +45,7 @@ def _project(points, h):
 
 
 def plane_corners(corners, h, grid=None):
-    """实时图和分屏导出共用同一组测量边界。"""
+    """分屏回放的坐标轴边界，必须与这一版导出数据使用相同的标定。"""
     world = _project(corners, h)
     return grid.project(world)[0] if grid is not None else world
 
@@ -213,6 +213,37 @@ class GridCorrection:
     hull: np.ndarray
     stats: dict
 
+    @classmethod
+    def from_metadata(cls, geometry):
+        """从本段保存的参数重建修正场，不读相机、不依赖窗口当前状态。"""
+        if geometry.get("model") != "square_phase_v1":
+            raise GridError("不支持的孔阵模型")
+
+        def array(name, shape):
+            value = np.asarray(geometry.get(name), dtype=np.float64)
+            if value.shape != shape or not np.isfinite(value).all():
+                raise GridError(f"孔阵参数 {name} 缺失或无效")
+            return value
+
+        axes = array("to_grid", (3, 3))
+        extent = array("extent", (2,))
+        coef = array("coef", (15, 2))
+        out = array("to_world", (3, 3))
+        hull = np.asarray(geometry.get("hull"), dtype=np.float32)
+        if (
+            hull.ndim != 2
+            or hull.shape[1] != 2
+            or len(hull) < 3
+            or not np.isfinite(hull).all()
+            or cv2.contourArea(hull) <= 0
+            or min(extent) <= 0
+        ):
+            raise GridError("孔阵支持区域无效")
+        _validate(extent, coef, axes, out)
+        keys = ("windows", "inliers", "holdout", "p90_cycles", "frames", "image_size", "model")
+        stats = {k: geometry[k] for k in keys if k in geometry}
+        return cls(axes, extent, coef, out, hull[:, None, :], stats)
+
     def __post_init__(self):
         self._axes = self.to_grid[:2].ravel().tolist()
         self._inverse = np.linalg.inv(self.to_grid[:2, :2]).ravel().tolist()
@@ -248,6 +279,7 @@ class GridCorrection:
     def metadata(self):
         return dict(
             self.stats,
+            model="square_phase_v1",
             to_grid=self.to_grid.tolist(),
             extent=self.extent.tolist(),
             coef=self.coef.tolist(),

@@ -1,4 +1,4 @@
-"""有界在途 JPEG、按采样帧索引的临时文件及长表导出。"""
+"""录像异步缓存、原始观测救援副本和停止后的双表、视频导出。"""
 
 import csv
 import json
@@ -6,7 +6,6 @@ import math
 import os
 import tempfile
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -16,9 +15,16 @@ import numpy as np
 
 from . import VERSION
 from .diagnostics import log, recovery_path
+from .grid import GridCorrection, plane_corners
+from .postprocess import calculate_motion
 from .timing import COLUMNS, disc_label
 
-VIDEO_MODES = {"clean": "原始画面", "markers": "三点标记", "readouts": "三点标记 + 回放读数", "split": "追踪读数 + 右侧同步轨迹"}
+VIDEO_MODES = {
+    "split": "运动读数 + 同步轨迹（推荐）",
+    "readouts": "三点标记 + 运动读数",
+    "markers": "仅三点标记",
+    "clean": "仅原始画面",
+}
 PALETTE = (
     (0, 207, 255),
     (255, 196, 49),
@@ -30,61 +36,72 @@ PALETTE = (
 
 
 class PositionJournal:
-    """异常退出的本地救援副本。只存已观测的逐帧量，不伪造尚未回填的中心差分。"""
+    """追加式原始记录的异常退出备份。录制线程不格式化 CSV、不等磁盘。"""
 
-    _deferred = {
-        "velocity_time",
-        "vx",
-        "vy",
-        "omega",
-        "difference_dt",
-        "velocity_valid",
-        "velocity_window_reliable",
-        "grid_window_inside",
-    }
-
-    def __init__(self):
+    def __init__(self, records, initial):
         self.path = recovery_path()
-        self.file = None
-        self.writer = None
         self.failed = False
-        self.next_flush = 0.0
+        self._owned = []
+        self._stop = threading.Event()
+        self._worker = None
+        if self.path is not None:
+            self._worker = threading.Thread(
+                target=self._run, args=(records, initial), name="raw-backup", daemon=True
+            )
+            self._worker.start()
 
-    def append(self, rows):
-        if self.path is None or self.failed:
-            return
+    def _run(self, records, initial):
         try:
-            if self.file is None:
-                self.file = self.path.open("x", encoding="utf-8-sig", newline="")
-                self.writer = csv.writer(self.file)
-                self.writer.writerow(name for name in COLUMNS if name not in self._deferred)
-                log.info("position recovery: %s", self.path.name)
-            for row in rows:
-                self.writer.writerow(
-                    value
-                    for key, value in zip(COLUMNS, row.csv_row(), strict=True)
-                    if key not in self._deferred
-                )
-            now = time.monotonic()
-            if now >= self.next_flush:
-                self.file.flush()
-                self.next_flush = now + 0.25
-        except OSError:
+            meta = self.path.with_suffix(".json")
+            with meta.open("x", encoding="utf-8") as f:
+                self._owned.append(meta)
+                json.dump(initial, f, ensure_ascii=False, allow_nan=False)
+            with self.path.open("x", encoding="utf-8-sig", newline="") as f:
+                self._owned.append(self.path)
+                writer = csv.writer(f)
+                writer.writerow((
+                    "video_frame", "source_frame", "time", "segment_id", "break_reason",
+                    "missing_frames", "skipped_reads", "device_ticks", "tick_hz", "host_read_ns",
+                    "source_time", "time_basis", "timing_quality", "object_id", "tracking_status",
+                    "p1_reliable", "p2_reliable", "p3_reliable",
+                    "p1_u_px", "p1_v_px", "p2_u_px", "p2_v_px", "p3_u_px", "p3_v_px",
+                ))
+                count = 0
+                while True:
+                    closing = self._stop.wait(0.25)
+                    # 只读完整的一帧（一个元组），主线程从不修改已提交的样本。
+                    batch = records[count:]
+                    if batch:
+                        for rows in batch:
+                            for sample in rows:
+                                t, s = sample.timing, sample.timing.stamp
+                                writer.writerow((
+                                    t.index, s.number, t.elapsed, t.segment, t.break_reason,
+                                    t.missing_frames, t.skipped_reads, s.ticks, s.tick_hz, s.host_read_ns,
+                                    s.seconds, s.basis, t.timing_quality, sample.object_id, sample.status,
+                                    *map(int, sample.trust),
+                                    *(sample.pixel.ravel() if sample.pixel is not None else (math.nan,) * 6),
+                                ))
+                        count += len(batch)
+                        f.flush()
+                    if closing:
+                        break
+        except Exception:
             self.failed = True
-            log.exception("position recovery file unavailable; manual export remains available")
+            log.exception("raw recovery file unavailable; manual export remains available")
 
     def close(self, keep=False):
-        if self.file is None:
+        if self._worker is None:
             return
-        try:
-            self.file.close()
-            if not keep:
-                self.path.unlink(missing_ok=True)
-        except OSError:
-            log.exception("position recovery close")
-        finally:
-            self.file = None
-            self.writer = None
+        self._stop.set()
+        self._worker.join()
+        self._worker = None
+        if not keep:
+            for path in self._owned:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    log.exception("raw recovery cleanup")
 
 
 class FrameStore:
@@ -237,34 +254,41 @@ def draw_tracks(image, trackers=None, rows=None):
     return image
 
 
-def draw_export_motion(image, rows):
+def draw_export_motion(image, rows, *, unit="mm", separate=False):
     """固定列宽避免数字变化导致面板跳动。取本帧回填值而非界面最近速度。"""
     f = rows[0].timing
     height, width = image.shape[:2]
     font = cv2.FONT_HERSHEY_SIMPLEX
     margin = min(12, width // 60, height // 50)
-    panel_width = min(width - 2 * margin, max(420, round(width * 0.48)), 780)
-    step = min(round(panel_width / 22), max(1, (height - 2 * margin) // (len(rows) + 2)))
+    panel_width = width - 2 * margin
+    if not separate:
+        panel_width = min(panel_width, max(420, round(width * 0.48)), 780)
+    step = min(round(panel_width / 23), max(1, (height - 2 * margin) // (len(rows) + 2)))
     if step < 2 or panel_width < 40:
         return image
     panel_height = step * (len(rows) + 2)
     x = width - margin - panel_width
     panel = image[margin : margin + panel_height, x : x + panel_width]
-    cv2.addWeighted(panel, 0.18, np.full_like(panel, (43, 31, 19)), 0.82, 0, dst=panel)
+    if separate:
+        panel[:] = (50, 36, 22)
+    else:
+        cv2.addWeighted(panel, 0.18, np.full_like(panel, (43, 31, 19)), 0.82, 0, dst=panel)
     white = (247, 246, 239)
     muted = (210, 205, 193)
 
     def text(value, left, right, line, color, align_right=False, ratio=0.61):
         scale = step * ratio / 28
-        size = cv2.getTextSize(value, font, scale, 1)[0][0]
+        thick = max(1, round(step / 29))
+        size = cv2.getTextSize(value, font, scale, thick)[0][0]
         if size > right - left:
             scale *= max(1, right - left) / size
-            size = cv2.getTextSize(value, font, scale, 1)[0][0]
+            size = cv2.getTextSize(value, font, scale, thick)[0][0]
         x = right - size if align_right else left
-        cv2.putText(panel, value, (x, round((line + 0.72) * step)), font, scale, color, 1, cv2.LINE_AA)
+        cv2.putText(panel, value, (x, round((line + 0.72) * step)), font, scale, color, thick, cv2.LINE_AA)
 
     pad = max(2, step // 2)
-    basis = f.stamp.basis.replace("_", " ").upper()
+    geometry = {"four": "4PT", "grid": "GRID", "pitch": "GRID / PITCH"}[rows[0].geometry_mode]
+    basis = f"{geometry}   {unit}   {unit}/s"
     vt = next((f"  tv={row.velocity_time:.4f}s" for row in rows if row.has_velocity), "")
     text(
         f"{f.elapsed:.4f}s  #{f.stamp.number}  S{f.segment}  N{rows[0].span}{vt}",
@@ -290,6 +314,8 @@ def draw_export_motion(image, rows):
             continue
         if row.status != "tracked":
             key += "?" if row.status == "checking" else "*"
+        if row.grid_region == "extrapolated":
+            key += "!"
         if row.has_velocity:
             vx, vy, omega = f"{row.vx:.2f}", f"{row.vy:.2f}", f"{row.omega:.3f}"
             magnitude = f"{math.hypot(row.vx, row.vy):.2f}"
@@ -315,80 +341,141 @@ def write_records(path, records):
 
 
 class TrajectoryPanel:
-    """从原始记录按帧递增绘制。底图只缓存历史线段，当前点与帧号不写入底图。"""
+    """只在导出视频时绘制。读数和轨迹共用同一条记录，不遮住左侧圆盘。"""
 
     def __init__(self, height, records, metadata):
         self.height = h = max(320, height)
-        self.width = w = max(416, 2 * round(h * .54))
+        self.width = w = max(416, 2 * round(h * 0.54))
         self.grid = np.full((h, w, 3), (36, 25, 16), np.uint8)
-        self.scale = min(2.6, max(.72, h / 570))
-        unit = metadata.get("unit", "mm")
+        self.scale = min(2.6, max(0.72, h / 570))
+        self.unit = metadata.get("unit", "mm")
+        self.header = min(round(h * 0.43), (len(records[0]) + 2) * round(w / 23) + 24)
+        chart = h - self.header
         corners = np.asarray(metadata.get("plot_corners", []), dtype=float)
-        samples = [(r.x,r.y) for rows in records for r in rows if r.identity_valid]
-        self.down = False
-        if corners.shape == (4,2) and np.isfinite(corners).all():
-            self.down = corners[:2,1].mean() < corners[2:,1].mean()
+        samples = [(r.x, r.y) for rows in records for r in rows if r.identity_valid]
+        self.axes = [0, 1]
+        self.sign = np.array([1, -1])
+        calibrated = corners.shape == (4, 2) and np.isfinite(corners).all()
+        if calibrated:
+            # 四角按画面左上、右上、右下、左下输入。兼容桌面 X 向下、Y 向右等约定，
+            # 只调整放映时的轴顺序和方向，不改变数据表或角速度符号。
+            right = corners[[1, 2]].mean(0) - corners[[0, 3]].mean(0)
+            down = corners[2:].mean(0) - corners[:2].mean(0)
+            if abs(right[1]) > abs(right[0]):
+                self.axes = [1, 0]
+            self.sign = np.where([right[self.axes[0]] < 0, down[self.axes[1]] < 0], -1, 1)
             samples.extend(corners)
-        points = np.asarray(samples or [(0.,0.),(1.,1.)])
-        lo, hi = points.min(axis=0), points.max(axis=0)
-        self.center = (lo + hi) * .5
-        self.origin = np.array([w * .548, h * .515])
-        # X、Y 使用相同物理比例，静止盘也有非零显示范围。
-        dx, dy = hi - lo
-        self.factor = min(.74*w / max(dx,1e-10), .70*h / max(dy,1e-10)) if max(dx,dy)>0 else h*.25
+        points = np.asarray(samples or [(0.0, 0.0), (1.0, 1.0)])[:, self.axes]
+        low, high = points.min(axis=0), points.max(axis=0)
+        self.center = (low + high) * 0.5
+        self.origin = np.array([w * 0.53, self.header + chart * 0.505])
+        # 横纵轴使用同一物理比例；静止盘也有非零显示范围。
+        span = high - low
+        span = np.maximum(span, max(span) * 0.3 if max(span) > 0 else 1.0)
+        self.factor = min(0.76 * w / span[0], 0.70 * chart / span[1])
         self.previous = {}
         self.last = None
-        self._text(self.grid, f"X / Y   ({unit})", .05*w, .079*h, (243,239,230), .83)
-        for k in range(-2,3):
-            x, y = round(self.origin[0]+w*.192*k), round(self.origin[1]+h*.18*k)
-            color = (78,62,45)
-            cv2.line(self.grid, (x,round(.155*h)), (x,round(.875*h)), color)
-            cv2.line(self.grid, (round(.164*w),y), (round(.932*w),y), color)
-            vx = self.center[0] + w*.192*k / self.factor
-            vy = self.center[1] + h*.18*k / self.factor * (1 if self.down else -1)
-            self._text(self.grid, f"{vx:.4g}", x, .947*h, align=.5)
-            self._text(self.grid, f"{vy:.4g}", .15*w, y+.012*h, align=1)
+        heading = self.header + 0.082 * chart
+        x, y = ("XY"[i] for i in self.axes)
+        xdir = "right" if self.sign[0] > 0 else "left"
+        ydir = "down" if self.sign[1] > 0 else "up"
+        self._text(
+            self.grid,
+            f"{x} {xdir}   {y} {ydir}   ({self.unit})",
+            0.035 * w,
+            heading,
+            (243, 239, 230),
+            0.51,
+        )
+        self._text(self.grid, "~ uncertain    ! extrapolated", 0.535 * w, heading, size=0.45)
+        self._draw_axes(span, chart)
+        if calibrated:
+            outline = np.array([self._position(p) for p in corners], np.int32)
+            cv2.polylines(self.grid, [outline], True, (139, 116, 85), 1, cv2.LINE_AA)
 
-    def _text(self, image, text, x, y, color=(199,181,151), size=.55, align=0):
+    def _draw_axes(self, span, height):
+        start = self.origin - span * self.factor / 2
+        end = self.origin + span * self.factor / 2
+        # 采用 1、2、5 系列的整齐刻度，避免把图框的额外空白误读成桌面尺寸。
+        wanted = max(span) / 5
+        power = 10 ** math.floor(math.log10(wanted))
+        step = power * next((k for k in (1, 2, 5) if k * power >= wanted), 10)
+        for axis in (0, 1):
+            low = (self.center[axis] - span[axis] / 2) / step
+            high = (self.center[axis] + span[axis] / 2) / step
+            for k in range(math.ceil(low - 0.02), math.floor(high + 0.02) + 1):
+                value = k * step
+                delta = (value - self.center[axis]) * self.factor * self.sign[axis]
+                pos = round(self.origin[axis] + delta)
+                color = (78, 62, 45)
+                if axis == 0:
+                    cv2.line(self.grid, (pos, round(start[1])), (pos, round(end[1])), color)
+                    self._text(self.grid, f"{value:.5g}", pos, end[1] + 0.078 * height, align=0.5)
+                else:
+                    cv2.line(self.grid, (round(start[0]), pos), (round(end[0]), pos), color)
+                    self._text(
+                        self.grid,
+                        f"{value:.5g}",
+                        start[0] - 0.018 * self.width,
+                        pos + 0.012 * height,
+                        align=1,
+                    )
+
+    def _text(self, image, text, x, y, color=(199, 181, 151), size=0.55, align=0, *, outline=False):
         font = cv2.FONT_HERSHEY_SIMPLEX
-        thick = max(1,round(self.scale*.85))
+        thick = max(1, round(self.scale * 0.85))
         scale = self.scale * size
         width = cv2.getTextSize(text, font, scale, thick)[0][0]
-        if align and width > self.width*.137:
-            scale *= self.width*.137/width
+        if align and width > self.width * 0.137:
+            scale *= self.width * 0.137 / width
             width = cv2.getTextSize(text, font, scale, thick)[0][0]
-        cv2.putText(image, text, (round(x-align*width),round(y)), font, scale, color, thick, cv2.LINE_AA)
+        pos = (round(x - align * width), round(y))
+        if outline:
+            # 只画在当前回放副本，防止盘号和同色的历史线段重合。
+            cv2.putText(image, text, pos, font, scale, (36, 25, 16), thick * 3 + 1, cv2.LINE_AA)
+        cv2.putText(image, text, pos, font, scale, color, thick, cv2.LINE_AA)
+
+    def _position(self, xy):
+        pos = (np.asarray(xy)[self.axes] - self.center) * self.sign * self.factor
+        return tuple(np.rint(self.origin + pos).astype(int))
 
     def point(self, row):
-        pos = (np.array([row.x, row.y]) - self.center) * self.factor
-        if not self.down:
-            pos[1] *= -1
-        return tuple(np.rint(self.origin + pos).astype(int))
+        return self._position((row.x, row.y))
 
     def render(self, rows):
         f = rows[0].timing
         prev = self.last
-        link = (prev is not None and not f.break_reason and f.segment == prev.segment
-                and f.index == prev.index + 1 and f.elapsed > prev.elapsed)
-        current = {r.object_id:self.point(r) for r in rows if r.identity_valid}
-        radius = max(4,round(5*self.scale))
+        link = (
+            prev is not None
+            and not f.break_reason
+            and f.segment == prev.segment
+            and f.index == prev.index + 1
+            and f.elapsed > prev.elapsed
+        )
+        current = {r.object_id: self.point(r) for r in rows if r.identity_valid}
+        radius = max(4, round(5 * self.scale))
         for key, p in current.items():
             if link and key in self.previous:
-                cv2.line(self.grid, self.previous[key], p, PALETTE[(key-1)%len(PALETTE)],
-                         max(2,round(2*self.scale)), cv2.LINE_AA)
+                cv2.line(
+                    self.grid,
+                    self.previous[key],
+                    p,
+                    PALETTE[(key - 1) % len(PALETTE)],
+                    max(2, round(2 * self.scale)),
+                    cv2.LINE_AA,
+                )
         self.previous, self.last = current, f
         out = self.grid.copy()
-        self._text(out, f"#{f.stamp.number}   {f.elapsed:.4f} s", .49*self.width, .079*self.height,
-                   (238,228,210), .61)
+        draw_export_motion(out[: self.header], rows, unit=self.unit, separate=True)
         for key, p in current.items():
-            color = PALETTE[(key-1)%len(PALETTE)]
-            cv2.circle(out, p, radius+2, (245,245,245), -1, cv2.LINE_AA)
+            color = PALETTE[(key - 1) % len(PALETTE)]
+            cv2.circle(out, p, radius + 2, (245, 245, 245), -1, cv2.LINE_AA)
             cv2.circle(out, p, radius, color, -1, cv2.LINE_AA)
-            self._text(out, disc_label(key), p[0]+radius*1.6, p[1]-radius, color, .75)
+            self._text(out, disc_label(key), p[0] + radius * 1.6, p[1] - radius, color, 0.75, outline=True)
         return out
 
 
-def video_images(frames, records, mode="clean", metadata=None):
+def video_images(frames, records, mode="split", metadata=None):
     """左右两侧共用同一条测量记录，不读取异步预览的最后一帧。"""
     panel = None
     if mode not in VIDEO_MODES:
@@ -401,10 +488,10 @@ def video_images(frames, records, mode="clean", metadata=None):
         if shape and shape != image.shape:
             raise ValueError("视频尺寸变化")
         shape = image.shape
-        if mode in ("readouts", "split"):
-            draw_export_motion(image, rows)
         if mode != "clean":
             draw_tracks(image, rows=rows)
+        if mode == "readouts":
+            draw_export_motion(image, rows, unit=(metadata or {}).get("unit", "mm"))
         h, w = image.shape[:2]
         if mode == "split":
             if panel is None:
@@ -419,7 +506,7 @@ def video_images(frames, records, mode="clean", metadata=None):
         yield image
 
 
-def export_video(frames, records, fps, base, progress, mode="clean", metadata=None):
+def export_video(frames, records, fps, base, progress, mode="split", metadata=None):
     from fractions import Fraction
     from itertools import chain
 
@@ -507,11 +594,43 @@ def export_bundle(
     files = []
     errors = []
     log.info("export start frames=%d fps=%s data_only=%s", len(records), fps, data_only)
+    initial = dict(initial)
+    geometry = initial.get("geometry", {})
+    mode = geometry.get("mode", "four")
+    video_mode = initial.get("video_mode", "split")
+    metadata = dict(pipeline="offline", csv={}, video_geometry=None)
+    playback = None
     if records:
-        progress("正在保存 CSV…")
-        path = base.with_suffix(".csv")
-        write_records(path, records)
+        span = initial["difference_span"]
+        progress("正在计算四角线性修正与运动量…")
+        playback = calculate_motion(records, fps, span)
+        path = folder / (base.name + "_线性修正.csv")
+        write_records(path, playback)
         files.append(path)
+        metadata["csv"]["four"] = path.name
+        try:
+            grid = None
+            if mode != "four":
+                # 先落盘四角表，再处理孔阵。校正失败时不能把四角数据当成球差数据。
+                playback = None
+                progress("正在逐点计算孔阵球差修正与运动量…")
+                grid = GridCorrection.from_metadata(geometry)
+                playback = calculate_motion(records, fps, span, grid=grid, mode=mode)
+                path = folder / (base.name + "_球差修正.csv")
+                write_records(path, playback)
+                files.append(path)
+                metadata["csv"][mode] = path.name
+            if geometry.get("h4") is not None:
+                initial["plot_corners"] = plane_corners(
+                    geometry["corners_px"], np.asarray(geometry["h4"], dtype=float), grid
+                ).tolist()
+            if not data_only and video_mode in ("split", "readouts"):
+                metadata["video_geometry"] = mode
+        except Exception as exc:
+            playback = None
+            log.exception("motion export failed")
+            errors.append("校正数据：" + str(exc))
+            metadata["error"] = str(exc)
     stem = "诊断_多盘_" + stamp
     try:
         path = folder / (stem + ".json")
@@ -521,8 +640,9 @@ def export_bundle(
                 dict(
                     version=VERSION,
                     initial=initial,
+                    motion_export=metadata,
                     fps=fps,
-                    frames=diagnostics,
+                    frames=list(diagnostics),
                     total_frames=len(records),
                     video_error=frames.error if frames is not None else None,
                 ),
@@ -543,10 +663,16 @@ def export_bundle(
     except Exception as exc:
         log.exception("diagnostic export failed")
         errors.append("诊断：" + str(exc))
-    if records and not data_only:
+    if playback and not data_only:
         try:
+            label = {"clean": "_原始画面", "markers": "_三点标记"}.get(
+                video_mode, "_线性修正" if mode == "four" else "_球差修正"
+            )
             files.insert(
-                0, export_video(frames, records, fps, base, progress, initial.get("video_mode", "clean"), initial)
+                0, export_video(
+                    frames, playback, fps, folder / (base.name + label), progress,
+                    video_mode, initial,
+                )
             )
         except Exception as exc:
             log.exception("video export failed")

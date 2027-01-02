@@ -2,17 +2,16 @@
 
 import math
 import time
-from collections import deque
 
 import cv2
 import numpy as np
 
 from .candidates import FrameScan
-from .diagnostics import log
-from .grid import LIVE_SAMPLES, MM_PER_UNIT, GridError, fit_empty, plane_corners
+from .diagnostics import FrameDiagnostics, log
+from .grid import LIVE_SAMPLES, MM_PER_UNIT, GridError, fit_empty
 from .markers import to_world
 from .recording import FrameStore, PositionJournal, draw_tracks
-from .timing import CenteredMotion, Measurement, Stamp, Timeline, disc_label
+from .timing import Stamp, Timeline, TrackSample, disc_label, validate_span
 from .tracking import RigidTracker, match_frame, protect_selection
 
 MAX_SECONDS = 30.0
@@ -31,7 +30,7 @@ class StableApp:
         self.frames = None
         self.journal = None
         self.revision = 0
-        self.video_mode = "clean"
+        self.video_mode = "split"
         self.unit = "mm"
         self.grid_requested = False
         self._grid_future = None
@@ -51,12 +50,12 @@ class StableApp:
         self.tracking_lost = False
         self.saved = False
         self.records = []
+        self.preview_packet = None
         self.timeline = None
-        self.diagnostics = deque(maxlen=1200)
+        self.diagnostics = FrameDiagnostics()
         self.before_failure = None
         self.failure_frame = None
         self.trackers = []
-        self.motions = []
         self.state = "CALIB"
         self.h = None
         self.grid = None
@@ -409,8 +408,7 @@ class StableApp:
 
     def idle_image(self):
         if self.state not in ("POINTS", "CALIB"):
-            if self.records and self.video_mode != "clean":
-                return draw_tracks(self.frame.copy(), rows=self.records[-1])
+            # 导出样式不影响预览。锁内只交出只读帧，不复制整张原图或画轨迹。
             return self.frame
         out = self.clean_frame.copy()
         if self.state == "POINTS":
@@ -450,15 +448,14 @@ class StableApp:
             raise ValueError("请先点选或圈选至少一个盘。")
         if self.drawing or self.replace_index is not None:
             raise ValueError("请先完成本次圈选，或点击撤销。")
+        validate_span(self.diff_span)
         protect_selection(self.clean_frame, self.proposals, self.scan.discs)
-        self.motions = [CenteredMotion(self.diff_span, self.fps) for _ in self.proposals]
         self.timeline = Timeline(self.fps)
         # 高帧率文件也能复用相同的局部快路和录像线程；不更改文件时间戳、帧率或读帧顺序。
         self.high_speed = self.fps >= 100
         self.frames = FrameStore(
             high_speed=self.high_speed, frame_bytes=self.clean_frame.nbytes if self.live_source else None
         )
-        self.journal = PositionJournal()
         self.trackers = list(self.proposals)
         self.first_live = self.live_source
         self.state = "RUN"
@@ -467,6 +464,8 @@ class StableApp:
             tr.initial["record_start_points"] = tr.pixel.tolist() if not tr.lost else None
             tr.velocity.fill(0)
             tr.counts.fill(0)
+        # 恢复副本只在后台分批读取这份只追加的列表，正常录制无需逐帧写盘。
+        self.journal = PositionJournal(self.records, self.initial_info())
         log.info(
             "confirm discs=%d fps=%s span=%s size=%s jpeg_workers=%d jpeg_limit=%d",
             len(self.trackers),
@@ -493,9 +492,6 @@ class StableApp:
         if self.full or self.tracking_lost or (self.frames and self.frames.error):
             raise ValueError("本段不可继续，请先保存数据并重新标记。")
         self.resuming = self.live_source
-        if self.resuming:
-            for motion in self.motions:
-                motion.reset()
         self.state = "RUN"
         self.message = "继续追踪"
         log.info("resume frames=%d split=%s", self.frame_id, self.resuming)
@@ -516,7 +512,6 @@ class StableApp:
         self.close()
         self.state = "POINTS"
         self.trackers = []
-        self.motions = []
         self.clean_frame = self.latest_frame = self.frame = frame
         # 退回点选界面，由预览线程找候选，不让记录线程同步重扫全图。
         self.scan.frame = frame
@@ -525,15 +520,6 @@ class StableApp:
         self.message = f"开拍复核未通过（{', '.join(bad)}），请在当前画面重新点选。"
         log.warning("live start rejected: %s", bad)
         return False
-
-    def _observed(self, timing, number, world, trusted, status):
-        # 仅修正输出读数。匹配、预测、身份复核继续用原始像素和原单应矩阵。
-        region = ""
-        if self.grid is not None:
-            world, region = self.grid.project(world)
-        row = Measurement.observed(timing, number, self.diff_span, world, trusted, status)
-        row.grid_region = region
-        return row
 
     def track_frame(self, frame, stamp, *, initial=False):
         if self.state != "RUN" or not self.storage_check():
@@ -570,63 +556,38 @@ class StableApp:
         matched = time.perf_counter()
         self.first_live = False
         rows = []
-        missing = []
-        for i, (tr, motion) in enumerate(zip(self.trackers, self.motions, strict=True)):
+        missing = 0
+        required = self.required  # 同一帧的所有盘使用同一复核门槛
+        for i, tr in enumerate(self.trackers):
             if initial:
                 tr.last_diag = {"initial": True}
-                row = self._observed(timing, i + 1, tr.reference, tr.trusted, "tracked")
+                world, observed, status = tr.reference, (True, True, True), "tracked"
             elif chosen[i] is not None:
                 model = chosen[i]
-                state = tr.commit(frame, model, self.required, resync)
-                row = self._observed(timing, i + 1, model.world, tr.trusted, state)
+                status = tr.commit(frame, model, required, resync)
+                world, observed = model.world, model.observed
             else:
                 reason = "ambiguous" if options[i] else "lost"
                 tr.miss(reason)
-                missing.append(disc_label(i + 1))
-                row = Measurement(timing, i + 1, self.diff_span, reason, reason=reason)
-            row.geometry_mode = self.geometry["mode"]
-            if row.valid:
-                # commit 总是替换 pixel 而不原地改写，快照不会被下一帧覆盖。
-                row.drawing = (
-                    tr.pixel,
-                    tr.radii,
-                    tuple("" if tr.trusted[j] else "?" if tr.counts[j] else "*" for j in range(3)),
+                missing += 1
+                rows.append(TrackSample(timing, i + 1, reason))
+                continue
+            # 像素、半径与匹配用的四角坐标不会原地改写；只有 trusted 需要冻结。
+            rows.append(
+                TrackSample(
+                    timing, i + 1, status, tr.pixel, world, tr.radii, tuple(tr.trusted.tolist()), observed
                 )
-            motion.add(row)
-            rows.append(row)
+            )
         if missing and self.failure_frame is None:
             self.before_failure = self.clean_frame
             self.failure_frame = frame
-        self.all_lost = self.all_lost + 1 if len(missing) == len(rows) else 0
-        self.records.append(tuple(rows))
-        self.journal.append(rows)
+        self.all_lost = self.all_lost + 1 if missing == len(rows) else 0
+        samples = tuple(rows)
+        self.records.append(samples)
         self.saved = False
-        self.diagnostics.append(
-            dict(
-                video_frame=timing.index,
-                source_frame=stamp.number,
-                match_ms=round((matched - start) * 1000, 3),
-                queue_ms=(
-                    round(max(0.0, start - stamp.host_read_ns * 1e-9) * 1000, 3)
-                    if self.live_source and stamp.host_read_ns is not None
-                    else None
-                ),
-                segment=timing.segment,
-                segment_time=timing.segment_time,
-                reason=timing.break_reason,
-                event=timing.event,
-                time_basis=timing.stamp.basis,
-                timing_quality=timing.timing_quality,
-                missing_frames=timing.missing_frames,
-                skipped_reads=timing.skipped_reads,
-                objects=[
-                    dict(tr.last_diag, object_id=i + 1, status=rows[i].status)
-                    for i, tr in enumerate(self.trackers)
-                ],
-            )
-        )
         self.clean_frame = self.latest_frame = frame
         self.frame = frame
+        self.preview_packet = frame, samples
         enqueue = time.perf_counter()
         try:
             self.frames.append(frame)
@@ -636,63 +597,10 @@ class StableApp:
             self.message = f"{exc}；可只保存数据。"
             log.exception("store frame=%d", timing.index)
             return self.frame
-        end = time.perf_counter()
-        self.diagnostics[-1].update(
-            enqueue_ms=round((end - enqueue) * 1000, 3), process_ms=round((end - start) * 1000, 3)
-        )
-        # 掉帧密集时不再每次写日志。分开记录匹配、录像缓存等待及总开销，以便实测定位。
-        if (
-            timing.index == 1
-            or timing.index % 100 == 0
-            or timing.break_reason in ("resume", "source_reset", "clock_reset")
-        ):
-            tail = list(self.diagnostics)[-100:]
-
-            def p95(key, samples=tail):
-                values = sorted(d[key] for d in samples if d.get(key) is not None)
-                return values[math.ceil(0.95 * len(values)) - 1] if values else -1.0
-
-            local = [d["objects"][0] for d in tail if d["objects"][0].get("route") == "single_local"]
-            detail = ""
-            if local:
-                detail = (
-                    f" flow_p95_ms={p95('flow_ms', local):.3f} color_p95_ms={p95('color_ms', local):.3f}"
-                    f" fit_p95_ms={p95('fit_ms', local):.3f} core_frames={sum(bool(d.get('core')) for d in local)}"
-                    f" soft_frames={sum(bool(d.get('soft')) for d in local)}"
-                    f" unique_frames={sum(bool(d.get('unique_local')) for d in local)}"
-                )
-            elif len(self.trackers) > 1:
-                for i, tr in enumerate(self.trackers):
-                    samples = [d["objects"][i] for d in tail]
-                    detail += (
-                        f" {disc_label(i + 1)}={tr.last_diag.get('route', 'initial')}"
-                        f"/{p95('match_ms', samples):.3f}ms"
-                        f"/probe:{sum(d.get('route') == 'recovery_probe' for d in samples)}"
-                        f"/reid:{sum(d.get('route') == 'reidentify' for d in samples)}"
-                    )
-
-            log.info(
-                "processed=%d source=%d clock=%s break=%s pending=%d missing=%s source_missing=%d "
-                "route=%s roi_px=%d match_p95_ms=%.3f enqueue_p95_ms=%.3f process_p95_ms=%.3f "
-                "queue_p95_ms=%.3f%s",
-                timing.index,
-                stamp.number,
-                stamp.basis,
-                timing.break_reason,
-                self.frames.pending,
-                missing,
-                self.timeline.missing,
-                self.trackers[0].last_diag.get("route", "initial"),
-                sum(t.last_diag.get("color_search_pixels", 0) for t in self.trackers),
-                p95("match_ms"),
-                p95("enqueue_ms"),
-                p95("process_ms"),
-                p95("queue_ms"),
-                detail,
+        finally:
+            self.diagnostics.add(
+                samples, self.trackers, start, matched, enqueue, time.perf_counter(), self.live_source
             )
-        self.message = f"追踪 {len(rows) - len(missing)} / {len(rows)} 盘"
-        if missing:
-            self.message += f"   {', '.join(missing)} 暂无唯一匹配，保留空值"
         if self.all_lost >= max(6, min(30, round(self.fps * 0.2))):
             self.state = "STOP"
             self.tracking_lost = True
@@ -715,24 +623,26 @@ class StableApp:
             missing_frames=self.timeline.missing if self.timeline else 0,
             unit=self.unit,
             video_mode=self.video_mode,
-            plot_corners=plane_corners(self.corners, self.h, self.grid).tolist() if self.h is not None else [],
-            geometry=dict(self.geometry, corners_px=np.asarray(self.corners).tolist(),
-                          h4=self.h.tolist() if self.h is not None else None),
+            fps=self.fps,
+            geometry=dict(
+                self.geometry,
+                corners_px=np.asarray(self.corners).tolist(),
+                h4=self.h.tolist() if self.h is not None else None,
+            ),
             live_source=self.live_source,
             recovery_frames=self.required,
             tracking_mode="single_local" if len(self.trackers) == 1 else "multi_local",
             retained_diagnostics=self.diagnostics.maxlen,
         )
 
-    def readings(self):
-        """实时表格：中心对应当前帧，后置差分额外给出速度归属时刻。"""
-        latest = self.records[-1] if self.records else ()
+    def readings(self, latest=None):
+        """预选显示四角粗坐标；录制时只显示各点的匹配状态，不求运动量。"""
+        if latest is None:
+            latest = self.records[-1] if self.records else ()
         values = []
         for i, tr in enumerate(self.proposals):
             if not latest:
                 world = to_world(tr.pixel, tr.h)
-                if self.grid is not None:
-                    world, _ = self.grid.project(world)
                 x, y = world.mean(0)
                 radius = f"{tr.radius:.2f}" if tr.radius else "—"
                 marker = f"{math.sqrt(float(tr.areas.mean()) / math.pi):.1f}"
@@ -774,19 +684,9 @@ class StableApp:
                 "lost": "缺测",
                 "ambiguous": "有歧义",
             }[row.status]
-            vel = self.motions[i].latest
-
-            def fmt(x):
-                return f"{x:.3f}" if math.isfinite(x) else "—"
-
-            speed = ("—",) * 5
-            if vel and row.valid:
-                speed = (
-                    f"{vel.velocity_time:.4f}" + ("" if vel.reliable else " *"),
-                    fmt(vel.vx),
-                    fmt(vel.vy),
-                    fmt(math.hypot(vel.vx, vel.vy)),
-                    fmt(vel.omega),
-                )
-            values.append((disc_label(i + 1), status, fmt(row.x), fmt(row.y), *speed))
+            points = tuple(
+                "—" if row.pixel is None else "可信" if trusted else "复核" if seen else "预测"
+                for trusted, seen in zip(row.trust, row.observed, strict=True)
+            )
+            values.append((disc_label(i + 1), status, *points))
         return values

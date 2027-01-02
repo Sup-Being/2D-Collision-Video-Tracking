@@ -35,7 +35,7 @@ def runtime():
         shutil.which("python"),
     ]
     check = (
-        "import sys;assert sys.maxsize>2**32;import av,cv2,numpy,matplotlib,tkinter as tk;"
+        "import sys;assert sys.maxsize>2**32;import av,cv2,numpy,tkinter as tk;"
         "r=tk.Tk();r.withdraw();r.destroy()"
     )
     seen = set()
@@ -71,7 +71,7 @@ def runtime():
         if result.returncode == 0:
             return str(exe), env
     raise RuntimeError(
-        "没有找到可同时运行 OpenCV、NumPy、Matplotlib、PyAV 和 Tk 的 64 位 Python。\n请检查项目虚拟环境，或运行 setup.ps1 安装依赖。"
+        "没有找到可同时运行 OpenCV、NumPy、PyAV 和 Tk 的 64 位 Python。\n请检查项目虚拟环境，或运行 setup.ps1 安装依赖。"
     )
 
 
@@ -233,9 +233,9 @@ def window_type(t):
             self.diff_value.set(str(c["span"]))
             self.app.corners = [list(row) for row in c["corners"]]
             self.root.title(
-                f"视频追踪 v{VERSION}  ·  " + path.stem + "  " + getattr(t, "calibration_info", "")
+                f"视频追踪 v{VERSION} · 录制后修正 · " + path.stem + "  " + getattr(t, "calibration_info", "")
             )
-            # 点选只预跟随，用户点击正式记录后才写数据和打开图窗。
+            # 点选只预跟随，正式记录只留匹配结果，保存时再计算运动量。
             self.action(self.apply_corners)
 
         def apply_corners(self):
@@ -633,7 +633,7 @@ def launch(path, auto):
 class Launcher:
     def __init__(self, root):
         self.root = root
-        root.title(f"二维碰撞 · 多盘追踪启动器 v{VERSION}")
+        root.title(f"二维碰撞 · 多盘追踪启动器 v{VERSION} · 录制后修正")
         root.resizable(False, False)
         style = ttk.Style(root)
         style.theme_use("clam")
@@ -723,7 +723,7 @@ class Launcher:
         self.preserve_field.grid(row=0, column=3, padx=8)
         ttk.Label(grid, text="启用后每次都要先测空桌，校正通过才能选盘。普通桌面不勾选，仅用四角。",
                   foreground="#355779").grid(row=1, column=0, columnspan=4, sticky="w", pady=(4, 0))
-        ttk.Label(geom, text="③ 放盘并点选，可同时跟随多盘；正式开始记录才打开轨迹图。").pack(anchor="w")
+        ttk.Label(geom, text="③ 放盘并点选。录制时只追踪；测过空桌后，保存两份表，视频用孔阵修正。").pack(anchor="w")
         label(cam, "全局设置：标定图、自动启动和追踪共用相机参数。", 0, 0, 4)
         ttk.Checkbutton(cam, text="启用帧率限制", variable=self.vars["limit"]).grid(
             row=1, column=0, sticky="w"

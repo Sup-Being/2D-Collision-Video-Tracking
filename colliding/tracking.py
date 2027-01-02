@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 from .local import Model, match_single
-from .markers import MarkerDetector, area_factor, body_signature, find_markers, to_world
+from .markers import RADIUS_LOG_LIMIT, MarkerDetector, area_factor, body_signature, find_markers, to_world
 
 
 def _marker_colors(frame, points):
@@ -344,9 +344,10 @@ class RigidTracker:
         third = (obs[a] + obs[b]) * 0.5 + [c * x - s * y, s * x + c * y]
         return to_world(third, self.inv)[0]
 
-    def _body_cost(self, frame, center):
+    def _body_cost(self, frame, center, *, continuous=False):
         core, radius = body_signature(
-            frame, center, self.reach, self.inv, measure_radius=self.radius is not None
+            frame, center, self.reach, self.inv, measure_radius=self.radius is not None,
+            continuous_radius=self.radius if continuous else None,
         )
         # 归一化色度降低均匀亮度变化的影响；黑白盘额外比较亮度。
         delta = math.dist(core / max(30, float(sum(core))), self._chroma)
@@ -356,7 +357,7 @@ class RigidTracker:
         cost = 3.5 * delta + 2 * bright
         if radius and self.radius:
             err = abs(math.log(radius / self.radius))
-            if err > 0.27:
+            if err > RADIUS_LOG_LIMIT:
                 return math.inf
             cost += 5 * err
         elif self.radius and not radius:
@@ -426,7 +427,8 @@ class RigidTracker:
             if not continuous or self._affine or not self._consistent_step(pixel, world):
                 return None
             self.last_diag["verified_local_triangle"] = True
-        body = self._body_cost(frame, world.mean(0))
+        # 仅连续、短位移且三点唯一的局部直配允许复核窄盘边。换位、找回仍用原判据。
+        body = self._body_cost(frame, world.mean(0), continuous=continuous)
         if not math.isfinite(body):
             return None
         score = 9.0 - body - 2.5 * sum(errors) - 0.52 * sum(abs(math.log(r)) for r in ratios)
@@ -588,12 +590,7 @@ class RigidTracker:
         self.pixel = model.pixel
         self.previous_raw = frame
         self.lost = 0
-        self.last_diag.update(
-            points=model.pixel.tolist(),
-            score=float(model.score),
-            observed=list(model.observed),
-            soft=model.soft,
-        )
+        self.last_diag.update(score=float(model.score), soft=model.soft)
         if not supported.all():
             return "predicted"
         return "tracked" if self.trusted.all() else "checking"

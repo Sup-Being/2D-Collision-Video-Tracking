@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import threading
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 
@@ -15,6 +16,54 @@ log = logging.getLogger("colliding")
 log.addHandler(logging.NullHandler())
 _path = None
 _fault_file = None
+
+
+class FrameDiagnostics:
+    """只采样耗时与匹配证据的引用；停止后才展开为诊断长表。"""
+
+    def __init__(self, maxlen=1200):
+        self.maxlen = maxlen
+        self._tail = deque(maxlen=maxlen)
+
+    def add(self, samples, trackers, start, matched, enqueue, end, live):
+        # 每次匹配都会替换 last_diag。不能存 tracker 或帧图像本身。
+        details = tuple(tr.last_diag for tr in trackers)
+        self._tail.append((samples, details, start, matched, enqueue, end, live))
+
+    def __len__(self):
+        return len(self._tail)
+
+    def __iter__(self):
+        for samples, details, start, matched, enqueue, end, live in self._tail:
+            timing = samples[0].timing
+            stamp = timing.stamp
+            objects = []
+            for sample, detail in zip(samples, details, strict=True):
+                obj = dict(detail, object_id=sample.object_id, status=sample.status)
+                if sample.pixel is not None:
+                    obj.update(points=sample.pixel.tolist(), observed=list(sample.observed))
+                objects.append(obj)
+            yield dict(
+                video_frame=timing.index,
+                source_frame=stamp.number,
+                match_ms=round((matched - start) * 1000, 3),
+                enqueue_ms=round((end - enqueue) * 1000, 3),
+                process_ms=round((end - start) * 1000, 3),
+                queue_ms=(
+                    round(max(0.0, start - stamp.host_read_ns * 1e-9) * 1000, 3)
+                    if live and stamp.host_read_ns is not None
+                    else None
+                ),
+                segment=timing.segment,
+                segment_time=timing.segment_time,
+                reason=timing.break_reason,
+                event=timing.event,
+                time_basis=stamp.basis,
+                timing_quality=timing.timing_quality,
+                missing_frames=timing.missing_frames,
+                skipped_reads=timing.skipped_reads,
+                objects=objects,
+            )
 
 
 def session_path(role="tracker"):

@@ -5,6 +5,7 @@ import json
 import math
 import os
 import tempfile
+import threading
 import time
 import unittest
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -15,7 +16,8 @@ import cv2
 import numpy as np
 
 from colliding.experiment import StableApp
-from colliding.grid import LIVE_SAMPLES, GridError, fit_grid
+from colliding.grid import LIVE_SAMPLES, GridCorrection, GridError, fit_empty, fit_grid
+from colliding.postprocess import calculate_motion
 from colliding.recording import export_bundle
 from colliding.timing import CenteredMotion, Measurement, Stamp, Timeline
 
@@ -145,7 +147,8 @@ class GridTests(unittest.TestCase):
         self.assertEqual(len(app.records), 1)
         self.assertEqual(app.records[0][0].timing.elapsed, 0.0)
         self.assertEqual(app.records[0][0].timing.stamp.number, 100)
-        self.assertEqual(app.records[0][0].geometry_mode, "pitch")
+        self.assertFalse(hasattr(app.records[0][0], "geometry_mode"))
+        self.assertEqual(app.initial_info()["geometry"]["mode"], "pitch")
         with self.assertRaisesRegex(ValueError, "重新标记"):
             app.calibrate(H)
         self.assertEqual(app.state, "RUN")
@@ -201,7 +204,7 @@ class GridTests(unittest.TestCase):
         self.assertEqual(app.geometry["mode"], "four")
         app.select_candidate(app.scan.hit((215, 314)))
         app.confirm()
-        np.testing.assert_allclose(app.records[0][0].points, app.trackers[0].reference.ravel())
+        np.testing.assert_allclose(app.records[0][0].world, app.trackers[0].reference)
 
     def test_profile_is_opt_in_and_uses_mm_even_when_coordinates_are_cm(self):
         import multidisc_launcher as launcher
@@ -223,7 +226,7 @@ class GridTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     launcher.validate(dict(config, **wrong))
 
-    def test_multidisc_preview_measurement_motion_and_export(self):
+    def test_multidisc_records_only_tracking_then_exports_independent_motion_tables(self):
         app = self.app(empty=True)
         with ThreadPoolExecutor(1) as pool:
             app.calibrate(H, grid_pool=pool)
@@ -240,17 +243,31 @@ class GridTests(unittest.TestCase):
             )
         for x in (215, 605):
             app.select_candidate(app.scan.hit((x, 314)))
-        preview = app.readings()
-        self.assertEqual(len(preview), 2)
-        app.diff_span = 4
-        app.confirm()
-        for i in range(1, 12):
-            app.track_frame(discs(self.image, i), Stamp(i + 1, i / 120, "file_fps"))
+        with (
+            patch.object(GridCorrection, "project", side_effect=AssertionError("live correction")),
+            patch.object(Measurement, "observed", side_effect=AssertionError("live measurement")),
+            patch.object(CenteredMotion, "add", side_effect=AssertionError("live derivative")),
+        ):
+            preview = app.readings()
+            self.assertEqual(len(preview), 2)
+            app.diff_span = 4
+            app.confirm()
+            for i in range(1, 12):
+                app.track_frame(discs(self.image, i), Stamp(i + 1, i / 120, "file_fps"))
+                self.assertIs(app.idle_image(), app.frame)
+                self.assertEqual(len(app.readings()[0]), 5)
+            self.assertEqual(app.video_mode, "split")
+            app.stop()
+            info = app.initial_info()
+        grid = GridCorrection.from_metadata(info["geometry"])
+        baseline = calculate_motion(app.records, 120, 4)
+        corrected = calculate_motion(app.records, 120, 4, grid=grid, mode="grid")
         for j, tracker in enumerate(app.trackers):
             np.testing.assert_array_equal(tracker.h, H)
-            rows = [pair[j] for pair in app.records]
+            rows = [pair[j] for pair in corrected]
+            first = baseline[0][j]
             np.testing.assert_allclose(
-                np.array(preview[j][2:4], float), [rows[0].x, rows[0].y], atol=0.006
+                np.array(preview[j][2:4], float), [first.x, first.y], atol=0.006
             )
             for row in rows:
                 self.assertEqual(row.status, "tracked")
@@ -261,7 +278,6 @@ class GridTests(unittest.TestCase):
             self.assertAlmostEqual(mid.vx, (b.x - a.x) * 30)
             self.assertAlmostEqual(mid.vy, (b.y - a.y) * 30)
             self.assertAlmostEqual(mid.omega, math.remainder(b.theta - a.theta, math.tau) * 30)
-        app.stop()
         with tempfile.TemporaryDirectory() as folder:
             files = export_bundle(
                 app.frames,
@@ -272,16 +288,30 @@ class GridTests(unittest.TestCase):
                 list(app.diagnostics),
                 data_only=True,
             )
+            self.assertTrue(files[0].name.endswith("_线性修正.csv"))
+            self.assertTrue(files[1].name.endswith("_球差修正.csv"))
             with files[0].open(encoding="utf-8-sig", newline="") as f:
+                linear = list(csv.DictReader(f))
+            with files[1].open(encoding="utf-8-sig", newline="") as f:
                 data = list(csv.DictReader(f))
+            for left, right in zip(linear, data, strict=True):
+                self.assertEqual(left["geometry_mode"], "four")
+                self.assertEqual(left["grid_region"], "")
+                for key in ("video_frame", "time", "source_frame", "object_id", "p1_u_px", "tracking_status"):
+                    self.assertEqual(left[key], right[key])
+            self.assertAlmostEqual(float(linear[12]["center_x"]), baseline[6][0].x)
+            self.assertNotAlmostEqual(float(data[12]["center_x"]), float(linear[12]["center_x"]))
             self.assertEqual(len(data), 24)
             self.assertEqual(data[12]["geometry_mode"], "grid")
             self.assertEqual(data[12]["grid_window_inside"], "1")
-            self.assertAlmostEqual(float(data[12]["center_x"]), app.records[6][0].x)
+            self.assertAlmostEqual(float(data[12]["center_x"]), corrected[6][0].x)
             self.assertAlmostEqual(
                 float(data[12]["p1_u_px"]), app.records[6][0].drawing[0][0, 0], places=4
             )
-            info = json.loads(files[1].read_text(encoding="utf8"))["initial"]["geometry"]
+            diagnostic = json.loads(files[2].read_text(encoding="utf8"))
+            self.assertEqual(diagnostic["motion_export"]["csv"]["grid"], files[1].name)
+            self.assertIsNone(diagnostic["motion_export"]["video_geometry"])
+            info = diagnostic["initial"]["geometry"]
             self.assertEqual(info["mode"], "grid")
             self.assertEqual(len(info["coef"]), 15)
             np.testing.assert_allclose(info["h4"], H)
@@ -301,6 +331,99 @@ class GridTests(unittest.TestCase):
         self.assertFalse(rows[1].reliable)
         self.assertTrue(rows[2].grid_window_inside)
         self.assertTrue(rows[2].reliable)
+
+    @unittest.skipUnless(os.getenv("COLLIDING_TEST_TK") == "1", "可选：隐藏窗口验证")
+    def test_live_worker_does_not_wait_for_dialog_or_compute_motion_until_export(self):
+        import tkinter as tk
+        from tkinter import filedialog, messagebox
+
+        from colliding.window import TrackerWindow
+
+        camera = Mock(spec=["read", "release"])
+
+        def read():
+            time.sleep(.008)
+            return True, self.frame
+
+        camera.read.side_effect = read
+        real_tk = tk.Tk
+
+        def hidden():
+            root = real_tk()
+            root.withdraw()
+            return root
+
+        calls = []
+        project = GridCorrection.project
+
+        def checked(grid, xy):
+            calls.append(threading.current_thread().name)
+            return project(grid, xy)
+
+        def pump(condition):
+            deadline = time.monotonic() + 6
+            while not condition() and time.monotonic() < deadline:
+                w.root.update()
+                time.sleep(.005)
+            error.assert_not_called()
+            self.assertTrue(condition(), app.message)
+
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(tk, "Tk", side_effect=hidden),
+            patch.object(messagebox, "showinfo"),
+            patch.object(messagebox, "showerror") as error,
+            patch.object(messagebox, "askyesno", return_value=True) as ask,
+            patch.object(filedialog, "askdirectory", return_value=folder),
+            patch.object(GridCorrection, "project", checked),
+        ):
+            w = TrackerWindow(camera, self.frame, 120, True)
+            app = w.app
+            try:
+                app.corners = CORNERS.tolist()
+                app.calibrate(H)
+                app.grid = fit_empty([self.image], CORNERS, H, "mm", 3)
+                app.geometry = dict(app.grid.metadata(), mode="grid", pitch_mm=3)
+                for x in (215, 605):
+                    app.select_candidate(app.scan.hit((x, 314)))
+                w.action(w.confirm)
+                pump(lambda: app.frame_id >= 14 and w._displayed_count > 0)
+                self.assertFalse(calls)
+                self.assertFalse(hasattr(w, "plot_window"))
+
+                def decline(*args, **kwargs):
+                    start = app.frame_id
+                    deadline = time.monotonic() + 2
+                    while app.frame_id - start < 3 and time.monotonic() < deadline:
+                        time.sleep(.01)
+                    grew.append(app.frame_id - start)
+                    return False
+
+                grew = []
+                ask.side_effect = decline
+                for name in ("重新标记", "关闭"):
+                    w.buttons[name].invoke()
+                self.assertEqual(len(grew), 2)
+                self.assertTrue(all(n >= 3 for n in grew))
+                self.assertEqual(app.state, "RUN")
+                self.assertFalse(calls)
+                w.buttons["只存数据"].invoke()
+                recorded = app.frame_id
+                pump(lambda: app.saved and not w.saving)
+                self.assertEqual(app.state, "STOP")
+                self.assertEqual(recorded, app.frame_id)
+                self.assertEqual(set(calls), {"export"})
+                self.assertEqual(len(list(Path(folder).glob("*.csv"))), 2)
+                self.assertFalse(list(Path(folder).glob("*.mp4")))
+            finally:
+                ask.side_effect = None
+                if w.saving:
+                    w.export_thread.join(timeout=6)
+                    w.save_tick()
+                w.close()
+                w.root.mainloop()
+                w.shutdown()
+            camera.release.assert_called_once()
 
     @unittest.skipUnless(os.getenv("COLLIDING_TEST_TK") == "1", "可选：隐藏窗口验证")
     def test_file_controls_block_occupied_table_keep_empty_frame_and_allow_retry(self):
@@ -362,7 +485,8 @@ class GridTests(unittest.TestCase):
                 self.assertEqual(w.cap.last_stamp.number, 3)
                 self.assertIsNotNone(w.app.scan.hit((215, 314)))
                 self.assertFalse(w.app.records)
-                self.assertIsNone(w.plot_window)
+                self.assertFalse(hasattr(w, "plot_window"))
+                self.assertFalse(w.root.bind("<KeyPress-p>"))
             finally:
                 w.close()
                 w.root.mainloop()

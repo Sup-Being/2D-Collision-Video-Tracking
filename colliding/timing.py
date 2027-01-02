@@ -4,6 +4,8 @@ import math
 from collections import deque
 from dataclasses import dataclass, replace
 
+import numpy as np
+
 
 def disc_label(object_id):
     """让编号和圈选顺序一致，换边后也不重新排序。"""
@@ -224,6 +226,30 @@ COLUMNS = (
 )
 
 
+@dataclass(frozen=True, slots=True)
+class TrackSample:
+    """匹配器输出的快照。world 是匹配几何所需的四角坐标，不是孔阵读数。"""
+
+    timing: FrameTime
+    object_id: int
+    status: str
+    pixel: np.ndarray | None = None
+    world: np.ndarray | None = None
+    radii: np.ndarray | None = None
+    trust: tuple = (False, False, False)
+    observed: tuple = (False, False, False)
+
+    @property
+    def drawing(self):
+        if self.pixel is None:
+            return None
+        tags = tuple(
+            "" if trusted else "?" if seen else "*"
+            for trusted, seen in zip(self.trust, self.observed, strict=True)
+        )
+        return self.pixel, self.radii, tags
+
+
 @dataclass(slots=True)
 class Measurement:
     timing: FrameTime
@@ -242,7 +268,7 @@ class Measurement:
     dt: float = math.nan
     reliable: bool = False
     velocity_time: float = math.nan
-    # 原图检测结果独立于绘制。只在预览和导出时创建带标记图，避免每个采集帧复制数 MB。
+    # 回放标记对应原图像素，不把校正后的平面坐标直接画到相机画面上。
     drawing: tuple | None = None
     geometry_mode: str = "four"
     grid_region: str = ""
@@ -325,10 +351,14 @@ class Measurement:
         )
 
 
+def validate_span(span):
+    if not isinstance(span, int) or span < 2 or span > 120 or span % 2:
+        raise ValueError("差分跨度必须为 2～120 之间的偶数")
+
+
 class CenteredMotion:
     def __init__(self, span, fps):
-        if not isinstance(span, int) or span < 2 or span > 120 or span % 2:
-            raise ValueError("差分跨度必须为 2～120 之间的偶数")
+        validate_span(span)
         if not math.isfinite(fps) or fps <= 0:
             raise ValueError("帧率必须为正数")
         self.span = span

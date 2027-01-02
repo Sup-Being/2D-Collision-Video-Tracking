@@ -145,9 +145,35 @@ def area_factor(pixel, homography):
 _ANGLES = np.arange(24) * (math.tau / 24)
 _RADII = np.arange(0.2, 3.05, 0.05)
 _RAYS = np.column_stack((np.cos(_ANGLES), np.sin(_ANGLES)))[None, :, :] * _RADII[:, None, None]
+RADIUS_LOG_LIMIT = 0.27
+_MAX_RADIUS_RATIO = math.exp(RADIUS_LOG_LIMIT)
+_EDGE_CONTRAST = 42.0
 
 
-def body_signature(frame, center, reach, inv, *, measure_radius=True):
+def _thin_rim(contrast, changed, start, expected):
+    """三点连续但远处桌纹被判为盘边时，只复核已有的径向剖面，不重采样。"""
+    # 仅接受初始半径附近（两个径向采样间隔以内）唯一的窄边。
+    near = (np.abs(_RADII[:-2] - expected) <= 0.10) & (_RADII[:-2] >= 0.94)
+    peaks = np.flatnonzero(near & changed[:-2] & changed[1:-1] & ~changed[2:])
+    if len(peaks) != 1:
+        return None
+    i = int(peaks[0])
+    if i + 3 >= start:
+        return None
+    # 两圈仍须各有至少 15 个方向超过原阈值，三圈平均也须通过；
+    # 边沿内侧和外侧都要回到半幅以下，排除缓变阴影和真正的大盘。
+    band = contrast[i : i + 3]
+    half = max(25.0, float(band.max()) * 0.5)
+    if (
+        band.mean() <= _EDGE_CONTRAST
+        or contrast[i - 1] >= half
+        or contrast[i + 3 : min(i + 6, start)].min() >= half
+    ):
+        return None
+    return i
+
+
+def body_signature(frame, center, reach, inv, *, measure_radius=True, continuous_radius=None):
     """沿平面上的 24 条射线测量，利用边缘的半幅位置减小虚焦造成的半径偏差。"""
     # 初始帧没有可靠外缘时，后续只比较盘芯，不做无从比较的半径扫描。
     rays = _RAYS if measure_radius else _RAYS[:7]
@@ -172,12 +198,18 @@ def body_signature(frame, center, reach, inv, *, measure_radius=True):
     # 每圈取第 15 大的色差，要求至少 15 个方向一致；排除标记、线条和邻盘。
     rank = len(_ANGLES) - 15
     contrast = np.sqrt(np.partition(power, rank, axis=1)[:, rank])
-    changed = contrast > 42.0
+    changed = contrast > _EDGE_CONTRAST
     edges = np.flatnonzero(changed[:-2] & changed[1:-1] & changed[2:] & (_RADII[:-2] >= 0.94))
     if not len(edges):
         return core, None
     start = edges[0]
     edge = contrast[start : start + 11]
+    if continuous_radius and _RADII[start - 1] * reach > continuous_radius * _MAX_RADIUS_RATIO:
+        # 即使半幅插值取最靠内一格，当前外缘也必然被拒绝。不能直接填入历史半径。
+        rim = _thin_rim(contrast, changed, start, continuous_radius / reach)
+        if rim is not None:
+            start = rim
+            edge = contrast[start : start + 3]
     threshold = max(25.0, float(edge.max()) * 0.5)
     k = start + int(np.argmax(edge >= threshold))
     radius = _RADII[k]
@@ -394,14 +426,18 @@ class MarkerDetector:
 
     def _components(self, mask, masks=None, *, min_area=6, core=False, dark_patch=None):
         # 先在完整搜索域里找所有非零像素，再裁掉纯黑空边，不改任何取色阈值。
-        # 多色分掩膜仍用原坐标。保留一圈空像素及偶数起点，以保留贴边剔除和分块顺序。
+        # 各点的原取色窗可能略有差别，即使是同色三点也不能只用一张掩膜替代。
+        # 保留一圈空像素及偶数起点，以保留贴边剔除和分块顺序。
         left = top = 0
-        if masks is None and mask.size >= 4096:
+        if mask.size >= 4096:
             x, y, w, h = cv2.boundingRect(mask)
             if not w:
                 return []
             left, top = max(0, x - 1) & ~1, max(0, y - 1) & ~1
-            mask = mask[top : y + h + 1, left : x + w + 1]
+            region = np.s_[top : y + h + 1, left : x + w + 1]
+            mask = mask[region]
+            if masks is not None:
+                masks = [m[region] for m in masks]  # 同步平移各点的取色窗，仅创建视图
         _, labels, stats, centers = cv2.connectedComponentsWithStats(mask, connectivity=8)
         if left or top:
             centers[1:] += (left, top)

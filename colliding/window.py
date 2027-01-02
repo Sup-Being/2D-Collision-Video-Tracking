@@ -22,18 +22,10 @@ from .recording import PALETTE, VIDEO_MODES, export_bundle
 from .sources import LightControls, MvsCamera, PhoneCamera, PrefetchCapture
 from .timing import disc_label
 
-# 在连接设备前装入绘图库。正式开始时只创建图窗，不在采集锁内导入 Matplotlib。
-try:
-    from .plot_window import PlotWindow
-except Exception as exc:
-    PlotWindow = None
-    PLOT_ERROR = str(exc)
-
-
 try:
     from PIL import Image, ImageTk
 except ImportError:
-    # 即使没有 Matplotlib 附带的 Pillow，也能用 Tk 的 PPM 预览和采集。
+    # 没有 Pillow 时也能用 Tk 的 PPM 预览和采集。
     ImageTk = None
 
 
@@ -101,7 +93,7 @@ class TrackerWindow:
         self.file_frame = 1
         self.root = tk.Tk()
         self.root.report_callback_exception = self.callback_error
-        self.root.title(f"视频追踪 v{VERSION} · 多盘实验")
+        self.root.title(f"视频追踪 v{VERSION} · 录制后修正")
         width = min(1320, max(920, self.root.winfo_screenwidth() - 64))
         height = min(850, max(650, self.root.winfo_screenheight() - 100))
         self.root.geometry(f"{width}x{height}")
@@ -128,12 +120,9 @@ class TrackerWindow:
         self._table_rows = ()
         self._button_key = None
         self._photo_size = None
-        self._ui_start = None
-        self._ui_times = []
         self._next_preview = 0.0
         self._last_preview = 0.0
         self._old_gen2_limit = None
-        self.plot_window = None
         self._displayed_count = 0
         self.coord_panel = None
         self.grid_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="grid-fit")
@@ -145,7 +134,6 @@ class TrackerWindow:
         self.canvas.bind("<B1-Motion>", lambda e: self.mouse(e, cv2.EVENT_MOUSEMOVE))
         self.root.bind("<ButtonRelease-1>", self.end_drag)
         self.root.bind("<Control-z>", lambda e: self.action(self.app.undo))
-        self.root.bind("<KeyPress-p>", lambda e: self.open_plot())
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self._prepare_live_preview()
         self.fit_timer = self.root.after(80, self.fit)
@@ -160,11 +148,6 @@ class TrackerWindow:
         # Tk 主线程、正式取样前处理。
         if not self.live or self.app.fps < 100:
             return
-        if PlotWindow is not None:
-            try:
-                PlotWindow.prepare_renderer()
-            except Exception:
-                log.exception("plot warm-up failed; will retry when recording")
         if gc.get_count()[2]:
             gc.collect()
 
@@ -246,12 +229,12 @@ class TrackerWindow:
         ).pack(anchor="w", pady=(0, 5))
         self.buttons = {}
 
-        def button(name, command, accent=False, parent=None):
+        def button(name, command, accent=False, parent=None, *, lock=True):
             b = ttk.Button(
                 parent or side,
                 text=name,
                 width=8,
-                command=lambda: self.action(command),
+                command=(lambda: self.action(command)) if lock else command,
                 style="Accent.TButton" if accent else "TButton",
             )
             if parent is not None:
@@ -289,7 +272,7 @@ class TrackerWindow:
         button("保存视频与数据", self.save, True)
         row = group()
         button("只存数据", lambda: self.save(True), parent=row)
-        button("重新标记", self.reset, parent=row)
+        button("重新标记", self.request_reset, parent=row, lock=False)
         if not self.live:
             label("本地视频 · 选起始帧")
             row = group()
@@ -299,7 +282,7 @@ class TrackerWindow:
         self.required = tk.StringVar(value="3")
         self.spin = ttk.Spinbox(side, from_=1, to=60, textvariable=self.required, width=8)
         self.spin.pack(fill="x")
-        label("中心差分跨度 N · 偶数 2～120")
+        label("导出差分跨度 N · 偶数 2～120")
         self.diff_value = tk.StringVar(value="10")
         self.diff_spin = ttk.Spinbox(
             side, from_=2, to=120, increment=2, textvariable=self.diff_value, width=8
@@ -308,7 +291,7 @@ class TrackerWindow:
         if isinstance(self.cap.cap, MvsCamera):
             label("首次拖动四角前可调整相机")
             button("相机参数 · 帧率 / 亮度", self.camera_dialog)
-        label("追踪画面与视频导出")
+        label("导出视频样式 · 不影响记录")
         self.video_box = ttk.Combobox(side, values=tuple(VIDEO_MODES.values()), state="readonly")
         self.video_box.set(VIDEO_MODES[self.app.video_mode])
         self.video_box.bind("<<ComboboxSelected>>", self.change_video)
@@ -333,7 +316,7 @@ class TrackerWindow:
         tk.Label(
             side, textvariable=self.info, bg=side_bg, fg="#c1ccda", justify="left", wraplength=220
         ).pack(fill="x", pady=8)
-        button("关闭", self.close)
+        button("关闭", self.close, lock=False)
         right = tk.Frame(self.root, bg="#111827")
         right.pack(side="left", fill="both", expand=True, padx=12, pady=12)
         self.status = tk.StringVar(value=self.app.message)
@@ -362,20 +345,19 @@ class TrackerWindow:
         ).pack(anchor="w", pady=(3, 0))
         grid = self.table_panel = tk.Frame(readout, bg="#111827")
         grid.pack(fill="x")
-        columns = ("盘号", "状态", "X", "Y", "速度时刻 / s", "Vx", "Vy", "|v|", "ω / rad·s⁻¹")
-        self.measure_columns = columns
-        self.select_columns = (
+        self.measure_columns = ("盘号", "状态", "1 号点", "2 号点", "3 号点")
+        columns = self.select_columns = (
             "盘号",
             "状态",
-            "X",
-            "Y",
+            "X · 四角",
+            "Y · 四角",
             "估计盘半径",
             "点半径 / px",
             "盘面色",
             "点色 H",
             "来源",
         )
-        self.select_mode = False
+        self.select_mode = None
         self.table = ttk.Treeview(grid, columns=columns, show="headings", height=2, selectmode="browse")
         for i, (col, w) in enumerate(zip(columns, (49, 62, 76, 76, 104, 84, 84, 78, 100), strict=True)):
             self.table.heading(col, text=col)
@@ -411,34 +393,6 @@ class TrackerWindow:
 
     def change_video(self, event=None):
         self.app.video_mode = next(k for k, v in VIDEO_MODES.items() if v == self.video_box.get())
-
-    def open_plot(self):
-        if self.closed or self.saving or not self.app.trackers:
-            return
-        try:
-            if self.plot_window is None:
-                if PlotWindow is None:
-                    raise RuntimeError(PLOT_ERROR)
-                self.plot_window = PlotWindow(self)
-            elif self.root.state() != "withdrawn":
-                self.plot_window.window.deiconify()
-                self.plot_window.window.lift()
-            self.refresh_plot(self._displayed_count)
-        except Exception as exc:
-            log.exception("open Plot")
-            messagebox.showerror(
-                "无法打开轨迹图", f"{exc}\n请运行 setup.ps1 -MultiDisc 检查绘图依赖。", parent=self.root
-            )
-
-    def refresh_plot(self, count):
-        if self.plot_window is None:
-            return
-        try:
-            self.plot_window.refresh(self.app.records, count)
-        except Exception as exc:
-            log.exception("plot refresh; acquisition continues")
-            self.plot_window.close()
-            self.status.set("轨迹图已关闭，采集不受影响：" + str(exc))
 
     def callback_error(self, cls, exc, tb):
         tk_error(cls, exc, tb)
@@ -656,11 +610,8 @@ class TrackerWindow:
                         self.cap.set_preview(self.app.state != "RUN")
                         self._paint_key = None
                         recording = selecting and self.app.state == "RUN"
-                    # 先切到正式采集，再在 Tk 主线程建图。图窗不占采集锁。
-                    if recording:
-                        if self.discovery is not None:
-                            self.discovery.suspend()
-                        self.open_plot()
+                    if recording and self.discovery is not None:
+                        self.discovery.suspend()
                 finally:
                     self.ui_ready.set()
                     if self.app.state != "RUN":
@@ -812,16 +763,20 @@ class TrackerWindow:
             raise ValueError("连续通过帧数必须为 1～60 的整数")
         self.app.required = value
 
-    def reset(self):
+    def request_reset(self):
+        # 模态确认框可能停留几秒。点取消时，正在运行的追踪不应因持锁而缺帧。
+        if self.saving or self.closed:
+            return
         if self.app.unsaved and not messagebox.askyesno(
             "未保存结果", "重新标记将清空本段结果，是否继续？", parent=self.root
         ):
             return
+        self.action(self.reset)
+
+    def reset(self):
         self.cancel_coordinates()
         if self.live:
             self.app.clean_frame = self.app.frame = self.app.latest_frame
-        if self.plot_window is not None:
-            self.plot_window.close()
         self._displayed_count = 0
         self.app.reset()
         self._prepare_live_preview()
@@ -856,6 +811,7 @@ class TrackerWindow:
 
     def save(self, data_only=False):
         self.app.stop()
+        self.cap.set_preview(True)
         if not self.app.records:
             raise ValueError("尚无数据，请先开始追踪。")
         folder = filedialog.askdirectory(title="选择保存目录", parent=self.root)
@@ -868,12 +824,12 @@ class TrackerWindow:
             app.fps,
             Path(folder),
             app.initial_info(),
-            tuple(app.diagnostics),
+            app.diagnostics,  # 保存期间暂停采集，由导出线程展开诊断
             app.before_failure,
             app.failure_frame,
         )
         self.saving = True
-        self.save_progress = "正在保存 CSV…"
+        self.save_progress = "停止记录，准备后台计算运动量…"
         self.status.set(self.save_progress)
 
         def work():
@@ -903,8 +859,13 @@ class TrackerWindow:
         self.saving = False
         if ok:
             self.app.saved = True
-            self.app.message = "已保存：" + str(result[0].parent)
-            messagebox.showinfo("保存完成", "\n".join(map(str, result)), parent=self.root)
+            notice = (
+                "已导出线性修正和球差修正两套数据。"
+                if self.app.grid is not None
+                else "本段未测空桌，仅导出四角线性修正数据。"
+            )
+            self.app.message = notice + "  " + str(result[0].parent)
+            messagebox.showinfo("保存完成", notice + "\n\n" + "\n".join(map(str, result)), parent=self.root)
         else:
             self.app.message = "保存未完成，测量记录已保留，可重试或只存数据。"
             messagebox.showerror("保存未完成", result, parent=self.root)
@@ -915,21 +876,19 @@ class TrackerWindow:
         if self.saving:
             messagebox.showinfo("正在保存", "请等待导出完成。", parent=self.root)
             return
+        if (self.app.unsaved or self.app.state == "RUN") and not messagebox.askyesno(
+            "未保存结果", "本段尚未保存，确定关闭？", parent=self.root
+        ):
+            return
         self.ui_ready.clear()
         try:
             with self.state_lock:
-                if self.app.unsaved and not messagebox.askyesno(
-                    "未保存结果", "本段尚未保存，确定关闭？", parent=self.root
-                ):
-                    return
                 self.closed = True
                 log.info("close requested frames=%d", self.app.frame_id)
                 self.worker_stop.set()
                 self.cap.stop_event.set()
         finally:
             self.ui_ready.set()
-        if self.plot_window is not None:
-            self.plot_window.close()
         self.root.after_cancel(self.tick_timer)
         self.root.after_cancel(self.fit_timer)
         self.status.set("正在停止读取与追踪…")
@@ -956,11 +915,6 @@ class TrackerWindow:
             self.worker.join()
         finally:
             self._capture_gc(False)
-        if self.plot_window is not None:
-            try:
-                self.plot_window.close()
-            except tk.TclError:
-                pass  # 根窗口已销毁，绘图线程已先结束
         if self.export_thread:
             self.export_thread.join()
         if self.discovery is not None:
@@ -993,8 +947,13 @@ class TrackerWindow:
         if self.select_mode != select:
             self.select_mode = select
             headings = self.select_columns if select else self.measure_columns
-            for col, title in zip(self.measure_columns, headings, strict=True):
+            visible = self.select_columns[:len(headings)]
+            self.table.configure(displaycolumns=visible)
+            for col, title in zip(visible, headings, strict=True):
                 self.table.heading(col, text=title)
+                self.table.column(
+                    col, anchor="center" if not select or col in self.measure_columns[:2] else "e"
+                )
 
     def _buttons(self, state, n, ready, can_continue, camera_locked, count):
         key = (
@@ -1062,49 +1021,53 @@ class TrackerWindow:
         self.spin.configure(state="normal" if not self.saving and not calibrating else "disabled")
         self.video_box.configure(state="disabled" if self.saving else "readonly")
 
-    def _snapshot(self):
+    def _snapshot(self, packet=None):
         app = self.app
-        app.poll_grid()
+        if packet is None:
+            app.poll_grid()
         try:
             self.apply_required()
         except (ValueError, tk.TclError):
             pass
-        app.storage_check()
-        if self.live and app.state != "RUN" and not app.tracking_lost:
-            ok, frame = self.cap.poll()
-            if ok is False:
-                app.state = "STOP"
-                app.tracking_lost = True
-                app.message = "视频连接中断，已有结果可保存。"
-            elif ok:
-                if frame.shape != app.clean_frame.shape:
-                    raise ValueError("视频尺寸变化，请重启并标定。")
-                app.preview(frame, self.cap.last_stamp, self.discovery)
-        state = app.state
+        if packet is None:
+            app.storage_check()
+            if self.live and app.state != "RUN" and not app.tracking_lost:
+                ok, frame = self.cap.poll()
+                if ok is False:
+                    app.state = "STOP"
+                    app.tracking_lost = True
+                    app.message = "视频连接中断，已有结果可保存。"
+                elif ok:
+                    if frame.shape != app.clean_frame.shape:
+                        raise ValueError("视频尺寸变化，请重启并标定。")
+                    app.preview(frame, self.cap.last_stamp, self.discovery)
+            state = app.state
+            count = app.frame_id
+            key = (
+                state, app.revision, id(app.clean_frame), self.zoom.get(), len(app.outline),
+                app.drawing, repr(app.corners), count,
+            )
+            image = app.idle_image() if key != self._paint_key else None
+            latest = app.records[-1] if count else ()
+        else:
+            # 只读已发布的一帧和同一时刻的不可变记录，不与寻点线程争用状态锁。
+            state = "RUN"
+            frame, latest = packet
+            count = latest[0].timing.index
+            key = (state, count, self.zoom.get())
+            image = frame if key != self._paint_key else None
+        self._paint_key = key
         n = len(app.proposals)
-        count = app.frame_id
-        key = (
-            state,
-            app.revision,
-            app.video_mode,
-            id(app.clean_frame),
-            self.zoom.get(),
-            len(app.outline),
-            app.drawing,
-            repr(app.corners),
-            count,
-        )
-        image = None
-        if key != self._paint_key:
-            self._paint_key = key
-            image = app.idle_image()
-        rows = app.readings()
-        timing = app.records[-1][0].timing if count else None
-        status = (self.rate_text if state == "RUN" else "") + app.message
+        rows = app.readings(latest)
+        timing = latest[0].timing if latest else None
+        status = app.message
+        if state == "RUN" and latest:
+            missing = [disc_label(r.object_id) for r in latest if r.pixel is None]
+            status = self.rate_text + f"追踪 {n - len(missing)} / {n} 盘"
+            if missing:
+                status += f"   {', '.join(missing)} 暂无唯一匹配，保留空值"
         if app.grid_note:
             status += "   ·   " + app.grid_note
-        if count and any(row.grid_region == "extrapolated" for row in app.records[-1]):
-            status += "（含外推）"
         if timing and timing.stamp.kind in ("mvs", "phone"):
             status += f"   ·   记录期间缺帧 {app.timeline.missing}"
         if state == "GRID":
@@ -1127,7 +1090,7 @@ class TrackerWindow:
             if n and self.live:
                 caption = "已选后只在附近跟随。可再点已标出的盘；新盘进入时请点「重扫候选」。"
             else:
-                caption = "逐个点击盘面选中，再点取消。漏检时从盘中心向外拖圆。正式记录时自动打开轨迹图。"
+                caption = "逐个点击盘面选中，再点取消。漏检时从盘中心向外拖圆。录制时只跟踪，保存时计算运动量。"
         elif state == "RUN" and not timing:
             tip = f"已选 {n} 盘  ·  等待第一帧"
             caption = "正式记录只包含点击之后的采样。"
@@ -1145,12 +1108,11 @@ class TrackerWindow:
                 "phone_arrival": "手机到达时间",
                 "host": "主机到达时间",
             }.get(timing.stamp.basis, timing.stamp.basis)
-            caption = (
-                f"{basis}   ·   位置为当前帧，速度延后 {app.diff_span // 2} 帧"
-                "   ·   * 含估计或预测    — 暂无有效值   ·   P 轨迹图"
+            output = (
+                "保存时计算两套数据，回放用孔阵球差修正"
+                if app.grid is not None else "未测空桌，仅导出四角线性修正"
             )
-        if app.state == "POINTS" and self.plot_window is not None:
-            self.plot_window.close()
+            caption = f"{basis}   ·   {output}   ·   差分跨度 {app.diff_span} 帧"
         if app.journal is not None and app.journal.failed:
             status += "   ·   临时位置备份不可用，请及时手动保存。"
         number = (
@@ -1195,33 +1157,9 @@ class TrackerWindow:
             self._photo_size = size
             self.canvas.configure(scrollregion=(0, 0, *size))
 
-    def _record_ui_cost(self, running, started, painted, plotting):
-        if not running:
-            self._ui_start = None
-            self._ui_times.clear()
-            return
-        if self._ui_start is None:
-            self._ui_start = started
-        end = time.perf_counter()
-        self._ui_times.append((painted, end - plotting, end - started))
-        if end - self._ui_start >= 2.0:
-            n = len(self._ui_times)
-            p95 = [
-                sorted(series)[int(0.95 * (n - 1))] * 1000 for series in zip(*self._ui_times, strict=True)
-            ]
-            log.info(
-                "displayed=%d ui_hz=%.1f plot=%s paint_p95_ms=%.2f plot_p95_ms=%.2f ui_p95_ms=%.2f",
-                self._displayed_count,
-                n / (end - self._ui_start),
-                self.plot_window is not None,
-                *p95,
-            )
-            self._ui_times.clear()
-            self._ui_start = end
-
     def _defer_preview(self, now):
         # 只让正在积压的高速实时源少搬运一次界面位图，不消耗/丢弃任何采集帧。
-        # 录像、位置记录始终逐帧进行，下一次预览和曲线会一起推进到同一帧。
+        # 视频缓存和位置记录仍逐帧进行；预览不补画积压的画面。
         if not self.live or self.app.state != "RUN" or self.app.fps < 100:
             return False
         queued = self.cap.queue.qsize()
@@ -1231,7 +1169,7 @@ class TrackerWindow:
             queued = max(queued, store.pending - store.workers)
         if queued < 3:
             return False
-        return now - self._last_preview < (0.08 if queued >= 7 else 0.05)
+        return now - self._last_preview < (0.15 if queued >= 7 else 0.08)
 
     def tick(self):
         started = time.perf_counter()
@@ -1246,24 +1184,26 @@ class TrackerWindow:
                 return
             if self._defer_preview(started):
                 return
-            self.ui_ready.clear()
-            try:
-                if not self.state_lock.acquire(timeout=0.012):
-                    return
+            packet = self.app.preview_packet if self.app.state == "RUN" else None
+            if packet is not None:
+                image, rows, status, tip, caption, info, buttons = self._snapshot(packet)
+            else:
+                self.ui_ready.clear()
                 try:
-                    image, rows, status, tip, caption, info, buttons = self._snapshot()
+                    if not self.state_lock.acquire(timeout=0.012):
+                        return
+                    try:
+                        image, rows, status, tip, caption, info, buttons = self._snapshot()
+                    finally:
+                        self.state_lock.release()
                 finally:
-                    self.state_lock.release()
-            finally:
-                self.ui_ready.set()
+                    self.ui_ready.set()
             if buttons[0] != "RUN":
                 # 自动到时、断流和全盘丢失不经过按钮回调。
                 self._capture_gc(False)
             self._last_preview = started
-            paint_start = time.perf_counter()
             if image is not None:
                 self._paint(image)
-            painted = time.perf_counter() - paint_start
             self._column_mode(buttons[0] == "POINTS")
             self._readouts(rows)
             self.status.set(status)
@@ -1272,9 +1212,6 @@ class TrackerWindow:
             self.info.set(info)
             self._buttons(*buttons)
             self._displayed_count = buttons[-1]
-            plotting = time.perf_counter()
-            self.refresh_plot(self._displayed_count)
-            self._record_ui_cost(buttons[0] == "RUN", started, painted, plotting)
         except Exception as exc:
             log.exception("preview failure")
             with self.state_lock:
@@ -1287,7 +1224,7 @@ class TrackerWindow:
             if not self.closed:
                 # Tk 的 after 可能晚醒十几毫秒。使用连续的显示时刻，不让每次迟到都
                 # 叠加到下一帧。拖窗、保存等长停顿只刷新最新图，不补播过期的 UI 帧。
-                period = 1 / 30
+                period = 1 / 20 if self.app.state == "RUN" and self.app.fps >= 100 else 1 / 30
                 if started - self._next_preview >= period:
                     self._next_preview = started
                 self._next_preview += period
